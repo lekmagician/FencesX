@@ -47,7 +47,7 @@ struct Fence {
     HWND hwnd = nullptr, edit = nullptr;
     std::wstring title, folder;
     RECT rc{};
-    bool collapsed = false, hoverClose = false;
+    bool collapsed = false;
     ID2D1HwndRenderTarget* rt = nullptr;
     int expandedH = 0, scroll = 0, hover = -1;
     ULONG notify = 0;
@@ -323,16 +323,11 @@ void DeleteFence(Fence* f) {
     Save();
 }
 
-// Title-bar buttons, right to left: collapse chevron, remove (x).
+// Title-bar collapse chevron.
 RECT CollapseRect(HWND h) {
     RECT c;
     GetClientRect(h, &c);
     return {c.right - S(30), 0, c.right - S(6), TH()};
-}
-RECT CloseRect(HWND h) {
-    RECT c;
-    GetClientRect(h, &c);
-    return {c.right - S(54), 0, c.right - S(30), TH()};
 }
 
 LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
@@ -354,7 +349,7 @@ void StartRename(Fence* f) {
     RECT r;
     GetWindowRect(f->hwnd, &r);
     f->edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", f->title.c_str(), WS_POPUP | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL,
-                              r.left + S(56), r.top + S(4), (r.right - r.left) - S(112), TH() - S(8), f->hwnd, nullptr,
+                              r.left + S(32), r.top + S(4), (r.right - r.left) - S(64), TH() - S(8), f->hwnd, nullptr,
                               g_inst, nullptr);
     if (!f->edit) return;
     SendMessageW(f->edit, WM_SETFONT, (WPARAM)g_bold, TRUE);
@@ -488,7 +483,7 @@ void Paint(Fence* f) {
         rt->DrawRoundedRectangle(body, rim, 1.f);
 
         if (!f->edit)
-            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(56), 0, W - S(56), th));
+            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(32), 0, W - S(32), th));
         // collapse chevron
         RECT b = CollapseRect(f->hwnd);
         float cx = (b.left + b.right) / 2.f, cy = th / 2.f, a = (float)S(4);
@@ -500,17 +495,6 @@ void Paint(Fence* f) {
             rt->DrawLine({cx - a, cy - a / 2}, {cx, cy + a / 2}, br, 1.6f);
             rt->DrawLine({cx, cy + a / 2}, {cx + a, cy - a / 2}, br, 1.6f);
         }
-        // remove (x)
-        RECT x = CloseRect(f->hwnd);
-        cx = (x.left + x.right) / 2.f;
-        a = (float)S(4);
-        if (f->hoverClose) {
-            br->SetColor(D2D1::ColorF(0.9f, 0.25f, 0.25f, 0.85f));
-            rt->FillEllipse(D2D1::Ellipse({cx, cy}, (float)S(9), (float)S(9)), br);
-        }
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
-        rt->DrawLine({cx - a, cy - a}, {cx + a, cy + a}, br, 1.6f);
-        rt->DrawLine({cx + a, cy - a}, {cx - a, cy + a}, br, 1.6f);
 
         if (!f->collapsed) {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f));
@@ -635,8 +619,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (L) return HTLEFT;
         if (R) return HTRIGHT;
-        RECT cr = CollapseRect(h), xr = CloseRect(h);
-        if (p.y < TH() && !PtInRect(&cr, p) && !PtInRect(&xr, p)) return HTCAPTION;  // drag title to move
+        RECT cr = CollapseRect(h);
+        if (p.y < TH() && !PtInRect(&cr, p)) return HTCAPTION;  // drag title to move
         return HTCLIENT;
     }
     case WM_WINDOWPOSCHANGING: {  // always sit on the desktop, under normal windows
@@ -672,11 +656,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         int i = HitItem(f, p);
-        RECT xr = CloseRect(h);
-        bool hc = PtInRect(&xr, p) != 0;
-        if (i != f->hover || hc != f->hoverClose) {
+        if (i != f->hover) {
             f->hover = i;
-            f->hoverClose = hc;
             InvalidateRect(h, nullptr, FALSE);
             TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0};
             TrackMouseEvent(&tme);
@@ -685,7 +666,6 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE:
         f->hover = -1;
-        f->hoverClose = false;
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -698,9 +678,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONUP: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        RECT cr = CollapseRect(h), xr = CloseRect(h);
+        RECT cr = CollapseRect(h);
         if (PtInRect(&cr, p)) ToggleCollapse(f);
-        else if (PtInRect(&xr, p)) DeleteFence(f);  // may delete f: return right away
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
