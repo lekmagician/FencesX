@@ -9,6 +9,7 @@ Projeto original e independente, sem relação com nenhum produto comercial.
 - Visual de vidro translúcido: fundo desfocado (acrílico), cantos arredondados, brilho suave.
 - Cercas na Área de Trabalho: mover (arraste o título), redimensionar (bordas), renomear (duplo clique no título), recolher/expandir (seta), remover (× no título).
 - Arraste ícones da Área de Trabalho para uma cerca; arraste da cerca para a Área de Trabalho, Explorer ou outra cerca.
+- Reorganize os ícones arrastando-os para outra posição dentro da cerca; a ordem é salva.
 - Duplo clique abre o item; botão direito: abrir, mostrar no Explorer, mover para a Área de Trabalho, propriedades.
 - Cerca pode exibir qualquer pasta ("Exibir outra pasta...").
 - Fica na bandeja do sistema: nova cerca, mostrar/ocultar todas (ou duplo clique no ícone), iniciar com o Windows, sair.

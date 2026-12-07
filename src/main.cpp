@@ -37,7 +37,7 @@ const char kSetupName[] = "FencesX-Setup.exe";
 const UINT kCheckDelayMs = 30 * 1000, kCheckEveryMs = 24 * 60 * 60 * 1000;
 
 struct Item {
-    std::wstring path, name;
+    std::wstring path, name, file;  // file = name on disk, used for the saved order
     int icon = 0;
     bool dir = false;
     ID2D1Bitmap* bmp = nullptr;  // cached icon for this fence's render target
@@ -52,6 +52,7 @@ struct Fence {
     int expandedH = 0, scroll = 0, hover = -1;
     ULONG notify = 0;
     std::vector<Item> items;
+    std::vector<std::wstring> order;  // file names in the user's order
 };
 
 HINSTANCE g_inst;
@@ -113,6 +114,7 @@ void Save() {
         put(s, L"W", std::to_wstring(f->rc.right - f->rc.left));
         put(s, L"H", std::to_wstring(f->expandedH));
         put(s, L"Collapsed", f->collapsed ? L"1" : L"0");
+        put(s, L"Order", JoinOrder(f->order));
     }
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, tmp.c_str());  // flush
     MoveFileExW(tmp.c_str(), g_ini.c_str(), MOVEFILE_REPLACE_EXISTING);   // atomic replace: no half-written layout
@@ -184,6 +186,7 @@ void Reload(Fence* f) {
             if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
             Item it;
             it.path = f->folder + L"\\" + fd.cFileName;
+            it.file = fd.cFileName;
             SHFILEINFOW sfi{};
             SHGetFileInfoW(it.path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_DISPLAYNAME | SHGFI_LARGEICON);
             it.name = sfi.szDisplayName[0] ? sfi.szDisplayName : fd.cFileName;
@@ -196,6 +199,15 @@ void Reload(Fence* f) {
     std::sort(f->items.begin(), f->items.end(), [](const Item& a, const Item& b) {
         return a.dir != b.dir ? a.dir : StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
     });
+    // then the user's order; new items keep the default order after the known ones
+    auto rank = [&](const Item& it) {
+        for (size_t i = 0; i < f->order.size(); ++i)
+            if (!_wcsicmp(f->order[i].c_str(), it.file.c_str())) return i;
+        return f->order.size();
+    };
+    std::stable_sort(f->items.begin(), f->items.end(), [&](const Item& a, const Item& b) { return rank(a) < rank(b); });
+    f->order.clear();
+    for (auto& it : f->items) f->order.push_back(it.file);
     f->hover = -1;
     ClampScroll(f);
     InvalidateRect(f->hwnd, nullptr, FALSE);
@@ -731,10 +743,37 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             UINT len = DragQueryFileW(d, i, nullptr, 0);
             std::wstring s(len, L'\0');
             DragQueryFileW(d, i, s.data(), len + 1);
-            if (!SameFolder(s, f->folder)) v.push_back(s);
+            v.push_back(s);
         }
+        POINT pt;
+        DragQueryPoint(d, &pt);
         DragFinish(d);
-        MoveFiles(h, v, f->folder);
+        // Position the drop lands on; empty space after the last icon means "at the end".
+        Grid g = GridOf(f);
+        int to = CellAt(g, pt.x, pt.y, TH() + PAD(), f->scroll, CW(), CH(), (int)f->items.size());
+        if (to < 0) to = (int)f->items.size();
+        std::vector<size_t> own;  // icons dragged inside this same fence: just reorder
+        std::vector<std::wstring> outside;
+        for (auto& s : v) {
+            size_t i = 0;
+            while (i < f->items.size() && !SameFolder(f->items[i].path, s)) ++i;
+            if (i < f->items.size()) own.push_back(i);
+            else if (!SameFolder(s, f->folder)) outside.push_back(s);
+        }
+        if (!own.empty()) {
+            MoveItems(f->items, own, to);
+            f->order.clear();
+            for (auto& it : f->items) f->order.push_back(it.file);
+            f->hover = -1;
+            InvalidateRect(h, nullptr, FALSE);
+            Save();
+        }
+        if (!outside.empty()) {  // new icons land where they were dropped
+            std::vector<std::wstring> names;
+            for (auto& s : outside) names.push_back(s.substr(s.find_last_of(L"\\/") + 1));
+            f->order.insert(f->order.begin() + std::min<size_t>(to, f->order.size()), names.begin(), names.end());
+            MoveFiles(h, outside, f->folder);
+        }
         return 0;
     }
     case WM_SHELLCHANGE:  // coalesce bursts of change events into one reload
@@ -1013,6 +1052,9 @@ void Load() {
         int wdt = std::max(S(140), (int)GetPrivateProfileIntW(s.c_str(), L"W", S(360), ini));
         f->expandedH = std::max(TH() + S(60), (int)GetPrivateProfileIntW(s.c_str(), L"H", S(240), ini));
         f->collapsed = GetPrivateProfileIntW(s.c_str(), L"Collapsed", 0, ini) != 0;
+        std::vector<wchar_t> ord(32768);
+        GetPrivateProfileStringW(s.c_str(), L"Order", L"", ord.data(), (DWORD)ord.size(), ini);
+        f->order = SplitOrder(ord.data());
         f->rc = {x, y, x + wdt, y + (f->collapsed ? TH() : f->expandedH)};
         if (!MonitorFromRect(&f->rc, MONITOR_DEFAULTTONULL))  // monitor gone: bring it back on screen
             OffsetRect(&f->rc, 100 - f->rc.left, 100 - f->rc.top);

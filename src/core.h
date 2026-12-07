@@ -5,6 +5,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <string>
+#include <vector>
 
 // Makes a fence title safe to use as a folder name.
 inline std::wstring SanitizeName(std::wstring s) {
@@ -91,4 +92,40 @@ inline bool IsNewerVersion(const std::string& a, const std::string& b) {
         return std::array<int, 3>{v[0], v[1], v[2]};
     };
     return parse(a) > parse(b);
+}
+
+// ---------- custom icon order (file names joined by '|', which a file name can't contain) ----------
+
+inline std::vector<std::wstring> SplitOrder(const std::wstring& s) {
+    std::vector<std::wstring> v;
+    size_t a = 0;
+    while (a < s.size()) {
+        size_t b = s.find(L'|', a);
+        if (b == std::wstring::npos) b = s.size();
+        if (b > a) v.push_back(s.substr(a, b - a));
+        a = b + 1;
+    }
+    return v;
+}
+
+inline std::wstring JoinOrder(const std::vector<std::wstring>& v) {
+    std::wstring s;
+    for (auto& n : v) s += (s.empty() ? L"" : L"|") + n;
+    return s;
+}
+
+// Moves the elements at positions `picked` so that they sit, in their current order, starting at
+// position `to` of the result (clamped to the end).
+template <class T> void MoveItems(std::vector<T>& v, std::vector<size_t> picked, size_t to) {
+    std::sort(picked.begin(), picked.end());
+    picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+    std::vector<T> moved, rest;
+    size_t k = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (k < picked.size() && picked[k] == i) moved.push_back(v[i]), ++k;
+        else rest.push_back(v[i]);
+    }
+    to = std::min(to, rest.size());
+    rest.insert(rest.begin() + to, moved.begin(), moved.end());
+    v = rest;
 }

@@ -35,5 +35,18 @@ int main() {
     assert(IsNewerVersion("v1.10.0", "1.9.0"));
     assert(!IsNewerVersion("v1.0.0", "1.0.0"));
     assert(!IsNewerVersion("v0.9.9", "1.0.0"));
+
+    assert((SplitOrder(L"a.lnk|b c.txt||d") == std::vector<std::wstring>{L"a.lnk", L"b c.txt", L"d"}));
+    assert(SplitOrder(L"").empty());
+    assert(JoinOrder({L"a", L"b"}) == L"a|b");
+    std::vector<int> v{0, 1, 2, 3, 4};
+    MoveItems(v, {0}, 3);  // drop first icon onto the 4th cell
+    assert((v == std::vector<int>{1, 2, 3, 0, 4}));
+    v = {0, 1, 2, 3, 4};
+    MoveItems(v, {4}, 0);
+    assert((v == std::vector<int>{4, 0, 1, 2, 3}));
+    v = {0, 1, 2, 3, 4};
+    MoveItems(v, {1, 3}, 99);  // past the end: append
+    assert((v == std::vector<int>{0, 2, 4, 1, 3}));
     std::puts("core_test: ok");
 }
