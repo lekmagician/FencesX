@@ -6,7 +6,8 @@ Projeto original e independente, sem relação com nenhum produto comercial.
 
 ## Recursos
 
-- Cercas na Área de Trabalho: mover (arraste o título), redimensionar (bordas), renomear (F2 ou menu), recolher/expandir (duplo clique no título ou seta).
+- Visual de vidro translúcido: fundo desfocado (acrílico), cantos arredondados, brilho suave.
+- Cercas na Área de Trabalho: mover (arraste o título), redimensionar (bordas), renomear (duplo clique no título), recolher/expandir (seta), remover (× no título).
 - Arraste ícones da Área de Trabalho para uma cerca; arraste da cerca para a Área de Trabalho, Explorer ou outra cerca.
 - Duplo clique abre o item; botão direito: abrir, mostrar no Explorer, mover para a Área de Trabalho, propriedades.
 - Cerca pode exibir qualquer pasta ("Exibir outra pasta...").
@@ -15,7 +16,7 @@ Projeto original e independente, sem relação com nenhum produto comercial.
 
 ## Baixo consumo
 
-- C++ / Win32 puro, executável único (~300 KB), sem .NET nem runtime extra.
+- C++ / Win32 + Direct2D, executável único (~300 KB), sem .NET nem runtime extra.
 - Zero polling: só reage a eventos do Windows (mouse, notificações de pasta). CPU em repouso: 0%.
 - Poucos MB de RAM.
 

@@ -13,6 +13,10 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <winhttp.h>
+#include <d2d1.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <wincodec.h>
 
 #include <string>
 #include <vector>
@@ -31,20 +35,20 @@ const wchar_t kReleaseApi[] = L"https://api.github.com/repos/lekmagician/FencesX
 const char kDownloadPrefix[] = "https://github.com/lekmagician/FencesX/releases/download/";
 const char kSetupName[] = "FencesX-Setup.exe";
 const UINT kCheckDelayMs = 30 * 1000, kCheckEveryMs = 24 * 60 * 60 * 1000;
-const COLORREF kBg = RGB(24, 26, 31), kTitle = RGB(38, 42, 50), kHover = RGB(62, 80, 108),
-               kBorder = RGB(72, 78, 90), kText = RGB(236, 236, 236), kHint = RGB(140, 144, 152);
 
 struct Item {
     std::wstring path, name;
     int icon = 0;
     bool dir = false;
+    ID2D1Bitmap* bmp = nullptr;  // cached icon for this fence's render target
 };
 
 struct Fence {
     HWND hwnd = nullptr, edit = nullptr;
     std::wstring title, folder;
     RECT rc{};
-    bool collapsed = false;
+    bool collapsed = false, hoverClose = false;
+    ID2D1HwndRenderTarget* rt = nullptr;
     int expandedH = 0, scroll = 0, hover = -1;
     ULONG notify = 0;
     std::vector<Item> items;
@@ -54,8 +58,12 @@ HINSTANCE g_inst;
 HWND g_tray;
 HICON g_icon, g_iconSm;
 HIMAGELIST g_iml;
-HFONT g_font, g_bold;
-HBRUSH g_brBg, g_brTitle, g_brHover, g_brBorder;
+HFONT g_bold;  // rename box
+ID2D1Factory* g_d2d;
+IDWriteFactory* g_dw;
+IWICImagingFactory* g_wic;
+IDWriteTextFormat *g_tfTitle, *g_tfItem, *g_tfHint;
+bool g_dwmRound = false;
 int g_dpi = 96, g_iconSz = 32;
 UINT g_taskbarCreated;
 bool g_visible = true;
@@ -163,7 +171,9 @@ int HitItem(Fence* f, POINT p) {
     return CellAt(GridOf(f), p.x, p.y, TH() + PAD(), f->scroll, CW(), CH(), (int)f->items.size());
 }
 
+template <class T> void SafeRelease(T*& p);
 void Reload(Fence* f) {
+    for (auto& it : f->items) SafeRelease(it.bmp);
     f->items.clear();
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW((f->folder + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
@@ -224,14 +234,18 @@ void DragItem(Fence* f, int i) {
 
 // ---------- fence windows ----------
 
+void ApplyGlass(HWND h);
+void UpdateShape(Fence* f);
+
 void CreateFenceWindow(Fence* f) {
     RECT r = f->rc;
-    f->hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_ACCEPTFILES, kFenceClass, f->title.c_str(),
+    f->hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES, kFenceClass, f->title.c_str(),
                               WS_POPUP | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top,
                               FindWindowW(L"Progman", nullptr),  // owned by the desktop: stays put on Win+D
                               nullptr, g_inst, f);
     if (!f->hwnd) return;
-    SetLayeredWindowAttributes(f->hwnd, 0, 235, LWA_ALPHA);
+    ApplyGlass(f->hwnd);
+    UpdateShape(f);
     DragAcceptFiles(f->hwnd, TRUE);
     Watch(f);
     Reload(f);
@@ -270,7 +284,11 @@ void ToggleCollapse(Fence* f) {
 }
 
 void DeleteFence(Fence* f) {
-    if (IsManaged(f) && !f->items.empty()) {
+    if (!IsManaged(f) || f->items.empty()) {
+        std::wstring q = L"Remover a cerca \"" + f->title + L"\"?" +
+                         (IsManaged(f) ? L"" : L"\n\nOs arquivos da pasta exibida não são alterados.");
+        if (MessageBoxW(f->hwnd, q.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    } else {
         int r = MessageBoxW(f->hwnd,
                             L"Mover os itens desta cerca de volta para a Área de Trabalho?\n\n"
                             L"Sim: move os itens para a Área de Trabalho.\n"
@@ -293,10 +311,16 @@ void DeleteFence(Fence* f) {
     Save();
 }
 
-RECT ButtonRect(HWND h) {
+// Title-bar buttons, right to left: collapse chevron, remove (x).
+RECT CollapseRect(HWND h) {
     RECT c;
     GetClientRect(h, &c);
-    return {c.right - S(28), 0, c.right - S(4), TH()};
+    return {c.right - S(30), 0, c.right - S(6), TH()};
+}
+RECT CloseRect(HWND h) {
+    RECT c;
+    GetClientRect(h, &c);
+    return {c.right - S(54), 0, c.right - S(30), TH()};
 }
 
 LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
@@ -311,15 +335,20 @@ LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PT
     return DefSubclassProc(h, m, w, l);
 }
 
+// The editor is its own small popup (not a child): the fence is pinned to the bottom of the
+// z-order and drawn with alpha, which a child EDIT control can't take part in.
 void StartRename(Fence* f) {
     if (f->edit) return;
-    RECT c;
-    GetClientRect(f->hwnd, &c);
-    f->edit = CreateWindowExW(0, L"EDIT", f->title.c_str(), WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL, S(30),
-                              S(5), c.right - S(60), TH() - S(10), f->hwnd, nullptr, g_inst, nullptr);
+    RECT r;
+    GetWindowRect(f->hwnd, &r);
+    f->edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", f->title.c_str(), WS_POPUP | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL,
+                              r.left + S(56), r.top + S(4), (r.right - r.left) - S(112), TH() - S(8), f->hwnd, nullptr,
+                              g_inst, nullptr);
+    if (!f->edit) return;
     SendMessageW(f->edit, WM_SETFONT, (WPARAM)g_bold, TRUE);
     SetWindowSubclass(f->edit, EditProc, 0, (DWORD_PTR)f->hwnd);
-    SetForegroundWindow(f->hwnd);
+    ShowWindow(f->edit, SW_SHOW);
+    SetForegroundWindow(f->edit);
     SetFocus(f->edit);
     SendMessageW(f->edit, EM_SETSEL, 0, -1);
     InvalidateRect(f->hwnd, nullptr, FALSE);
@@ -342,59 +371,168 @@ void EndRename(Fence* f, bool commit) {
     InvalidateRect(f->hwnd, nullptr, FALSE);
 }
 
-void Paint(Fence* f, HDC dc) {
+// ---------- glass look: Direct2D with alpha over a blurred (acrylic) desktop ----------
+
+template <class T> void SafeRelease(T*& p) {
+    if (p) p->Release();
+    p = nullptr;
+}
+
+int Radius() { return g_dwmRound ? S(8) : S(14); }  // Windows 11 rounds the window (and its blur) itself
+
+void ReleaseTarget(Fence* f) {
+    for (auto& it : f->items) SafeRelease(it.bmp);
+    SafeRelease(f->rt);
+}
+
+void ApplyGlass(HWND h) {
+    MARGINS m{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(h, &m);
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
+    int corner = 2 /*DWMWCP_ROUND*/;
+    g_dwmRound = SUCCEEDED(DwmSetWindowAttribute(h, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof corner));
+    // Undocumented but stable since Windows 10 1803; unlike DWM backdrops it stays blurred when the window is inactive.
+    struct AccentPolicy { int state, flags; DWORD color; int anim; };
+    struct CompositionData { int attr; void* data; SIZE_T size; };
+    using SetWCA = BOOL(WINAPI*)(HWND, CompositionData*);
+    static auto set = (SetWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    if (set) {
+        AccentPolicy a{4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 2, 0x10201010 /*AABBGGRR: faint tint*/, 0};
+        CompositionData d{19 /*WCA_ACCENT_POLICY*/, &a, sizeof a};
+        set(h, &d);
+    }
+}
+
+void UpdateShape(Fence* f) {
+    if (g_dwmRound) return;
     RECT c;
     GetClientRect(f->hwnd, &c);
-    FillRect(dc, &c, g_brBg);
-    RECT t{0, 0, c.right, TH()};
-    FillRect(dc, &t, g_brTitle);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, kText);
-    SelectObject(dc, g_bold);
-    if (!f->edit) {
-        RECT tt{S(30), 0, c.right - S(30), TH()};
-        DrawTextW(dc, f->title.c_str(), -1, &tt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-    // collapse arrow
-    RECT b = ButtonRect(f->hwnd);
-    int cx = (b.left + b.right) / 2, cy = TH() / 2, a = S(4);
-    POINT tri[3];
-    if (f->collapsed) {
-        tri[0] = {cx - a / 2, cy - a}; tri[1] = {cx - a / 2, cy + a}; tri[2] = {cx + a / 2 + 1, cy};
-    } else {
-        tri[0] = {cx - a, cy - a / 2}; tri[1] = {cx + a, cy - a / 2}; tri[2] = {cx, cy + a / 2 + 1};
-    }
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SelectObject(dc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, kHint);
-    Polygon(dc, tri, 3);
+    int d = 2 * Radius();
+    SetWindowRgn(f->hwnd, CreateRoundRectRgn(0, 0, c.right + 1, c.bottom + 1, d, d), TRUE);
+}
 
-    if (!f->collapsed) {
-        SelectObject(dc, g_font);
-        IntersectClipRect(dc, 0, TH(), c.right, c.bottom);
-        if (f->items.empty()) {
-            RECT r{0, TH(), c.right, c.bottom};
-            SetTextColor(dc, kHint);
-            DrawTextW(dc, L"Arraste ícones para cá", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        Grid g = GridOf(f);
-        SetTextColor(dc, kText);
-        for (int i = 0; i < (int)f->items.size(); ++i) {
-            RECT r = CellRect(f, g, i);
-            if (r.bottom < TH() || r.top > c.bottom) continue;
-            if (i == f->hover) {
-                RECT hr = r;
-                InflateRect(&hr, -S(2), -S(2));
-                FillRect(dc, &hr, g_brHover);
-            }
-            ImageList_Draw(g_iml, f->items[i].icon, dc, r.left + (CW() - g_iconSz) / 2, r.top + S(6), ILD_TRANSPARENT);
-            RECT tr{r.left + S(4), r.top + S(10) + g_iconSz, r.right - S(4), r.bottom - S(2)};
-            DrawTextW(dc, f->items[i].name.c_str(), -1, &tr,
-                      DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
-        }
-        SelectClipRgn(dc, nullptr);
+ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, int index) {
+    HICON hi = ImageList_GetIcon(g_iml, index, ILD_NORMAL);
+    if (!hi) return nullptr;
+    IWICBitmap* wb = nullptr;
+    IWICFormatConverter* cv = nullptr;
+    ID2D1Bitmap* b = nullptr;
+    if (SUCCEEDED(g_wic->CreateBitmapFromHICON(hi, &wb)) && SUCCEEDED(g_wic->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(wb, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                 WICBitmapPaletteTypeCustom)))
+        rt->CreateBitmapFromWicBitmap(cv, nullptr, &b);
+    SafeRelease(cv);
+    SafeRelease(wb);
+    DestroyIcon(hi);
+    return b;
+}
+
+D2D1_RECT_F RF(const RECT& r) { return D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom); }
+
+// White text with a soft dark shadow so it reads on any wallpaper.
+void GlassText(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstring& s, IDWriteTextFormat* fmt,
+               D2D1_RECT_F r, float alpha = 1.f) {
+    br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f * alpha));
+    rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, D2D1::RectF(r.left + 1, r.top + 1, r.right + 1, r.bottom + 1), br,
+                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
+    rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+ID2D1LinearGradientBrush* Gradient(ID2D1RenderTarget* rt, float h, float a0, float a1) {
+    D2D1_GRADIENT_STOP st[2] = {{0.f, D2D1::ColorF(1, 1, 1, a0)}, {1.f, D2D1::ColorF(1, 1, 1, a1)}};
+    ID2D1GradientStopCollection* sc = nullptr;
+    ID2D1LinearGradientBrush* b = nullptr;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(st, 2, &sc)))
+        rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, h}), sc, &b);
+    SafeRelease(sc);
+    return b;
+}
+
+void Paint(Fence* f) {
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    if (!f->rt) {
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                                  D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                                                  96.f, 96.f);  // 1 unit = 1 pixel; sizes are scaled with S()
+        if (FAILED(g_d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(f->hwnd, D2D1::SizeU(c.right, c.bottom)),
+                                                 &f->rt)))
+            return;
     }
-    FrameRect(dc, &c, g_brBorder);
+    ID2D1HwndRenderTarget* rt = f->rt;
+    float W = (float)c.right, H = (float)c.bottom, R = (float)Radius(), th = (float)TH();
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+    ID2D1SolidColorBrush* br = nullptr;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.20f), &br);
+    ID2D1LinearGradientBrush* sheen = Gradient(rt, H, 0.20f, 0.04f);  // light from above
+    ID2D1LinearGradientBrush* rim = Gradient(rt, H, 0.60f, 0.12f);    // bright top edge, fading down
+    if (br && sheen && rim) {
+        D2D1_ROUNDED_RECT body{D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R, R};
+        rt->FillRoundedRectangle(body, br);  // slight dark base keeps labels legible
+        rt->FillRoundedRectangle(body, sheen);
+        rt->DrawRoundedRectangle(body, rim, 1.f);
+
+        if (!f->edit)
+            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(56), 0, W - S(56), th));
+        // collapse chevron
+        RECT b = CollapseRect(f->hwnd);
+        float cx = (b.left + b.right) / 2.f, cy = th / 2.f, a = (float)S(4);
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
+        if (f->collapsed) {
+            rt->DrawLine({cx - a / 2, cy - a}, {cx + a / 2, cy}, br, 1.6f);
+            rt->DrawLine({cx + a / 2, cy}, {cx - a / 2, cy + a}, br, 1.6f);
+        } else {
+            rt->DrawLine({cx - a, cy - a / 2}, {cx, cy + a / 2}, br, 1.6f);
+            rt->DrawLine({cx, cy + a / 2}, {cx + a, cy - a / 2}, br, 1.6f);
+        }
+        // remove (x)
+        RECT x = CloseRect(f->hwnd);
+        cx = (x.left + x.right) / 2.f;
+        a = (float)S(4);
+        if (f->hoverClose) {
+            br->SetColor(D2D1::ColorF(0.9f, 0.25f, 0.25f, 0.85f));
+            rt->FillEllipse(D2D1::Ellipse({cx, cy}, (float)S(9), (float)S(9)), br);
+        }
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
+        rt->DrawLine({cx - a, cy - a}, {cx + a, cy + a}, br, 1.6f);
+        rt->DrawLine({cx + a, cy - a}, {cx - a, cy + a}, br, 1.6f);
+
+        if (!f->collapsed) {
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f));
+            rt->DrawLine({R, th}, {W - R, th}, br, 1.f);
+            rt->PushAxisAlignedClip(D2D1::RectF(0, th + 1, W, H - 1), D2D1_ANTIALIAS_MODE_ALIASED);
+            if (f->items.empty())
+                GlassText(rt, br, L"Arraste ícones para cá", g_tfHint, D2D1::RectF(0, th, W, H), 0.7f);
+            Grid g = GridOf(f);
+            for (int i = 0; i < (int)f->items.size(); ++i) {
+                RECT r = CellRect(f, g, i);
+                if (r.bottom < TH() || r.top > c.bottom) continue;
+                Item& it = f->items[i];
+                if (i == f->hover) {
+                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+                    D2D1_RECT_F hr = RF(r);
+                    hr = D2D1::RectF(hr.left + S(3), hr.top + S(3), hr.right - S(3), hr.bottom - S(3));
+                    rt->FillRoundedRectangle({hr, (float)S(8), (float)S(8)}, br);
+                }
+                if (!it.bmp) it.bmp = IconBitmap(rt, it.icon);
+                if (it.bmp) {
+                    float ix = r.left + (CW() - g_iconSz) / 2.f, iy = (float)(r.top + S(6));
+                    rt->DrawBitmap(it.bmp, D2D1::RectF(ix, iy, ix + g_iconSz, iy + g_iconSz));
+                }
+                GlassText(rt, br, it.name, g_tfItem,
+                          D2D1::RectF((float)(r.left + S(3)), (float)(r.top + S(10) + g_iconSz), (float)(r.right - S(3)),
+                                      (float)(r.bottom - S(2))));
+            }
+            rt->PopAxisAlignedClip();
+        }
+    }
+    SafeRelease(rim);
+    SafeRelease(sheen);
+    SafeRelease(br);
+    if (rt->EndDraw() == D2DERR_RECREATE_TARGET) ReleaseTarget(f);  // GPU reset: rebuilt on next paint
 }
 
 void ItemMenu(Fence* f, int i, POINT sp) {
@@ -426,7 +564,7 @@ bool FenceMenu(Fence* f, POINT sp) {
     AppendMenuW(m, MF_STRING, 4, L"Abrir pasta da cerca");
     AppendMenuW(m, MF_STRING, 5, L"Exibir outra pasta...");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 6, L"Excluir cerca");
+    AppendMenuW(m, MF_STRING, 6, L"Remover cerca");
     SetForegroundWindow(f->hwnd);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, f->hwnd, nullptr);
     DestroyMenu(m);
@@ -485,8 +623,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (L) return HTLEFT;
         if (R) return HTRIGHT;
-        RECT btn = ButtonRect(h);
-        if (p.y < TH() && !f->edit && !PtInRect(&btn, p)) return HTCAPTION;  // drag title to move
+        RECT cr = CollapseRect(h), xr = CloseRect(h);
+        if (p.y < TH() && !PtInRect(&cr, p) && !PtInRect(&xr, p)) return HTCAPTION;  // drag title to move
         return HTCLIENT;
     }
     case WM_WINDOWPOSCHANGING: {  // always sit on the desktop, under normal windows
@@ -502,6 +640,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_SIZE:
+        if (f->rt) f->rt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l)));
+        UpdateShape(f);
         ClampScroll(f);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
@@ -510,30 +650,21 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
-    case WM_PAINT: {  // double buffered
+    case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT c;
-        GetClientRect(h, &c);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, c.right, c.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        Paint(f, mem);
-        BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        BeginPaint(h, &ps);
+        Paint(f);
         EndPaint(h, &ps);
         return 0;
     }
-    case WM_CTLCOLOREDIT:
-        SetTextColor((HDC)w, kText);
-        SetBkColor((HDC)w, kTitle);
-        return (LRESULT)g_brTitle;
     case WM_MOUSEMOVE: {
-        int i = HitItem(f, {GET_X_LPARAM(l), GET_Y_LPARAM(l)});
-        if (i != f->hover) {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        int i = HitItem(f, p);
+        RECT xr = CloseRect(h);
+        bool hc = PtInRect(&xr, p) != 0;
+        if (i != f->hover || hc != f->hoverClose) {
             f->hover = i;
+            f->hoverClose = hc;
             InvalidateRect(h, nullptr, FALSE);
             TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0};
             TrackMouseEvent(&tme);
@@ -542,6 +673,7 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE:
         f->hover = -1;
+        f->hoverClose = false;
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -554,8 +686,9 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONUP: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        RECT btn = ButtonRect(h);
-        if (PtInRect(&btn, p)) ToggleCollapse(f);
+        RECT cr = CollapseRect(h), xr = CloseRect(h);
+        if (PtInRect(&cr, p)) ToggleCollapse(f);
+        else if (PtInRect(&xr, p)) DeleteFence(f);  // may delete f: return right away
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
@@ -564,8 +697,8 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_NCLBUTTONDBLCLK:
-        if (w == HTCAPTION) {
-            ToggleCollapse(f);
+        if (w == HTCAPTION) {  // double-click the title to rename
+            StartRename(f);
             return 0;
         }
         break;
@@ -615,6 +748,7 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         GetWindowRect(h, &f->rc);
         if (f->notify) SHChangeNotifyDeregister(f->notify);
         f->notify = 0;
+        ReleaseTarget(f);
         f->hwnd = f->edit = nullptr;
         return 0;
     }
@@ -903,13 +1037,31 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     NONCLIENTMETRICSW ncm{};
     ncm.cbSize = sizeof ncm;
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
     ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
     g_bold = CreateFontIndirectW(&ncm.lfMessageFont);
-    g_brBg = CreateSolidBrush(kBg);
-    g_brTitle = CreateSolidBrush(kTitle);
-    g_brHover = CreateSolidBrush(kHover);
-    g_brBorder = CreateSolidBrush(kBorder);
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d);
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_dw));
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic));
+    if (!g_d2d || !g_dw || !g_wic) {
+        MessageBoxW(nullptr, L"Não foi possível iniciar a renderização gráfica (Direct2D).", kAppName, MB_ICONERROR);
+        return 1;
+    }
+    auto format = [&](IDWriteTextFormat** out, float px, DWRITE_FONT_WEIGHT weight, bool wrap) {
+        g_dw->CreateTextFormat(ncm.lfMessageFont.lfFaceName, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                               DWRITE_FONT_STRETCH_NORMAL, px, L"", out);
+        IDWriteTextFormat* t = *out;
+        t->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        t->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        t->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        IDWriteInlineObject* dots = nullptr;
+        g_dw->CreateEllipsisTrimmingSign(t, &dots);
+        t->SetTrimming(&trim, dots);
+        SafeRelease(dots);
+    };
+    format(&g_tfTitle, (float)S(13), DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+    format(&g_tfItem, (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, true);
+    format(&g_tfHint, (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, false);
 
     SHFILEINFOW sfi{};
     g_iml = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
