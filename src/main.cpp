@@ -1,0 +1,798 @@
+// FencesX: lightweight desktop fences for Windows.
+// Pure Win32, fully event driven: no polling timers, so idle CPU is 0%.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+
+#include <string>
+#include <vector>
+
+#include "core.h"
+
+namespace {
+
+const wchar_t kAppName[] = L"FencesX";
+const wchar_t kFenceClass[] = L"FencesX.Fence";
+const wchar_t kTrayClass[] = L"FencesX.Tray";
+const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const UINT WM_TRAY = WM_APP + 1, WM_SHELLCHANGE = WM_APP + 2, WM_ENDRENAME = WM_APP + 3;
+const COLORREF kBg = RGB(24, 26, 31), kTitle = RGB(38, 42, 50), kHover = RGB(62, 80, 108),
+               kBorder = RGB(72, 78, 90), kText = RGB(236, 236, 236), kHint = RGB(140, 144, 152);
+
+struct Item {
+    std::wstring path, name;
+    int icon = 0;
+    bool dir = false;
+};
+
+struct Fence {
+    HWND hwnd = nullptr, edit = nullptr;
+    std::wstring title, folder;
+    RECT rc{};
+    bool collapsed = false;
+    int expandedH = 0, scroll = 0, hover = -1;
+    ULONG notify = 0;
+    std::vector<Item> items;
+};
+
+HINSTANCE g_inst;
+HWND g_tray;
+HICON g_icon, g_iconSm;
+HIMAGELIST g_iml;
+HFONT g_font, g_bold;
+HBRUSH g_brBg, g_brTitle, g_brHover, g_brBorder;
+int g_dpi = 96, g_iconSz = 32;
+UINT g_taskbarCreated;
+bool g_visible = true;
+std::wstring g_root, g_ini;
+std::vector<Fence*> g_fences;
+
+int S(int v) { return MulDiv(v, g_dpi, 96); }
+int TH() { return S(28); }
+int PAD() { return S(6); }
+int CW() { return S(84); }
+int CH() { return g_iconSz + S(48); }
+
+Fence* FromHwnd(HWND h) { return reinterpret_cast<Fence*>(GetWindowLongPtrW(h, GWLP_USERDATA)); }
+
+std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+    PWSTR p = nullptr;
+    std::wstring r;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) r = p;
+    CoTaskMemFree(p);
+    return r;
+}
+
+// ---------- persistence (INI in %APPDATA%\FencesX) ----------
+
+void Save() {
+    std::wstring tmp = g_ini + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD n;
+    WriteFile(h, "\xFF\xFE", 2, &n, nullptr);  // UTF-16 BOM so the profile API writes Unicode
+    CloseHandle(h);
+    auto put = [&](const std::wstring& sec, const wchar_t* key, const std::wstring& v) {
+        WritePrivateProfileStringW(sec.c_str(), key, v.c_str(), tmp.c_str());
+    };
+    put(L"General", L"Count", std::to_wstring(g_fences.size()));
+    for (size_t i = 0; i < g_fences.size(); ++i) {
+        Fence* f = g_fences[i];
+        if (f->hwnd) GetWindowRect(f->hwnd, &f->rc);
+        if (!f->collapsed) f->expandedH = f->rc.bottom - f->rc.top;
+        std::wstring s = L"Fence" + std::to_wstring(i);
+        put(s, L"Title", f->title);
+        put(s, L"Folder", f->folder);
+        put(s, L"X", std::to_wstring(f->rc.left));
+        put(s, L"Y", std::to_wstring(f->rc.top));
+        put(s, L"W", std::to_wstring(f->rc.right - f->rc.left));
+        put(s, L"H", std::to_wstring(f->expandedH));
+        put(s, L"Collapsed", f->collapsed ? L"1" : L"0");
+    }
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, tmp.c_str());  // flush
+    MoveFileExW(tmp.c_str(), g_ini.c_str(), MOVEFILE_REPLACE_EXISTING);   // atomic replace: no half-written layout
+}
+
+std::wstring UniqueFolder(const std::wstring& title) {
+    std::wstring base = g_root + L"\\" + SanitizeName(title);
+    for (int n = 1; n < 1000; ++n) {
+        std::wstring p = n == 1 ? base : base + L" (" + std::to_wstring(n) + L")";
+        if (CreateDirectoryW(p.c_str(), nullptr)) return p;
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+    return base;
+}
+
+bool IsManaged(const Fence* f) { return SameFolder(ParentDir(f->folder), g_root); }
+
+// ---------- files ----------
+
+bool MoveFiles(HWND owner, const std::vector<std::wstring>& src, const std::wstring& dst) {
+    std::wstring from;
+    for (auto& s : src)
+        if (!SameFolder(ParentDir(s), dst)) from += s + L'\0';
+    if (from.empty()) return true;
+    from += L'\0';
+    std::wstring to = dst + L'\0';
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = owner;
+    op.wFunc = FO_MOVE;
+    op.pFrom = from.c_str();
+    op.pTo = to.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOCONFIRMMKDIR;  // never overwrites, Ctrl+Z works
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+RECT CellRect(Fence* f, const Grid& g, int i) {
+    int x = g.x0 + (i % g.cols) * CW(), y = TH() + PAD() + (i / g.cols) * CH() - f->scroll;
+    return {x, y, x + CW(), y + CH()};
+}
+
+Grid GridOf(Fence* f) {
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    return MakeGrid(c.right, PAD(), CW());
+}
+
+void ClampScroll(Fence* f) {
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    int maxS = std::max(0, ContentHeight(GridOf(f), (int)f->items.size(), CH(), PAD()) - (int)(c.bottom - TH()));
+    f->scroll = std::clamp(f->scroll, 0, maxS);
+}
+
+int HitItem(Fence* f, POINT p) {
+    if (f->collapsed) return -1;
+    return CellAt(GridOf(f), p.x, p.y, TH() + PAD(), f->scroll, CW(), CH(), (int)f->items.size());
+}
+
+void Reload(Fence* f) {
+    f->items.clear();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((f->folder + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            Item it;
+            it.path = f->folder + L"\\" + fd.cFileName;
+            SHFILEINFOW sfi{};
+            SHGetFileInfoW(it.path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_DISPLAYNAME | SHGFI_LARGEICON);
+            it.name = sfi.szDisplayName[0] ? sfi.szDisplayName : fd.cFileName;
+            it.icon = sfi.iIcon;
+            it.dir = fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            f->items.push_back(it);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(f->items.begin(), f->items.end(), [](const Item& a, const Item& b) {
+        return a.dir != b.dir ? a.dir : StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    f->hover = -1;
+    ClampScroll(f);
+    InvalidateRect(f->hwnd, nullptr, FALSE);
+}
+
+// Shell change notifications instead of polling: Windows tells us when the folder changes.
+void Watch(Fence* f) {
+    if (f->notify) SHChangeNotifyDeregister(f->notify);
+    f->notify = 0;
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(f->folder.c_str());
+    if (!pidl) return;
+    SHChangeNotifyEntry e{pidl, FALSE};
+    f->notify = SHChangeNotifyRegister(f->hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
+                                       SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEITEM |
+                                           SHCNE_RENAMEFOLDER | SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_ATTRIBUTES,
+                                       WM_SHELLCHANGE, 1, &e);
+    ILFree(pidl);
+}
+
+// Real shell drag & drop: items can go to the desktop, Explorer or another fence.
+void DragItem(Fence* f, int i) {
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(f->items[i].path.c_str());
+    if (!pidl) return;
+    PIDLIST_ABSOLUTE parent = ILClone(pidl);
+    ILRemoveLastID(parent);
+    PCUITEMID_CHILD child = reinterpret_cast<PCUITEMID_CHILD>(ILFindLastID(pidl));
+    IDataObject* obj = nullptr;
+    if (SUCCEEDED(SHCreateDataObject(parent, 1, &child, nullptr, IID_PPV_ARGS(&obj)))) {
+        DWORD effect = 0;
+        SHDoDragDrop(f->hwnd, obj, nullptr, DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+        obj->Release();
+    }
+    ILFree(parent);
+    ILFree(pidl);
+}
+
+// ---------- fence windows ----------
+
+void CreateFenceWindow(Fence* f) {
+    RECT r = f->rc;
+    f->hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_ACCEPTFILES, kFenceClass, f->title.c_str(),
+                              WS_POPUP | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                              FindWindowW(L"Progman", nullptr),  // owned by the desktop: stays put on Win+D
+                              nullptr, g_inst, f);
+    if (!f->hwnd) return;
+    SetLayeredWindowAttributes(f->hwnd, 0, 235, LWA_ALPHA);
+    DragAcceptFiles(f->hwnd, TRUE);
+    Watch(f);
+    Reload(f);
+    if (g_visible) ShowWindow(f->hwnd, SW_SHOWNOACTIVATE);
+}
+
+void StartRename(Fence* f);
+
+Fence* NewFence(POINT at, bool rename) {
+    auto* f = new Fence;
+    f->title = L"Nova cerca";
+    f->folder = UniqueFolder(f->title);
+    int w = S(360), h = S(240);
+    f->rc = {at.x - w / 2, at.y - S(14), at.x + w / 2, at.y - S(14) + h};
+    f->expandedH = h;
+    g_fences.push_back(f);
+    CreateFenceWindow(f);
+    Save();
+    if (rename && f->hwnd) StartRename(f);
+    return f;
+}
+
+void ToggleCollapse(Fence* f) {
+    RECT r;
+    GetWindowRect(f->hwnd, &r);
+    if (!f->collapsed) {
+        f->expandedH = r.bottom - r.top;
+        f->collapsed = true;
+        r.bottom = r.top + TH();
+    } else {
+        f->collapsed = false;
+        r.bottom = r.top + std::max(f->expandedH, TH() + S(60));
+    }
+    SetWindowPos(f->hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    Save();
+}
+
+void DeleteFence(Fence* f) {
+    if (IsManaged(f) && !f->items.empty()) {
+        int r = MessageBoxW(f->hwnd,
+                            L"Mover os itens desta cerca de volta para a Área de Trabalho?\n\n"
+                            L"Sim: move os itens para a Área de Trabalho.\n"
+                            L"Não: os itens ficam na pasta da cerca.",
+                            kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return;
+        if (r == IDYES) {
+            std::vector<std::wstring> v;
+            for (auto& it : f->items) v.push_back(it.path);
+            if (!MoveFiles(f->hwnd, v, KnownFolder(FOLDERID_Desktop))) return;
+        }
+    }
+    if (IsManaged(f)) RemoveDirectoryW(f->folder.c_str());  // only succeeds if empty
+    if (f->notify) SHChangeNotifyDeregister(f->notify);
+    f->notify = 0;
+    HWND h = f->hwnd;
+    g_fences.erase(std::find(g_fences.begin(), g_fences.end(), f));
+    DestroyWindow(h);
+    delete f;
+    Save();
+}
+
+RECT ButtonRect(HWND h) {
+    RECT c;
+    GetClientRect(h, &c);
+    return {c.right - S(28), 0, c.right - S(4), TH()};
+}
+
+LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
+    HWND fence = reinterpret_cast<HWND>(ref);
+    if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
+        PostMessageW(fence, WM_ENDRENAME, w == VK_RETURN, 0);
+        return 0;
+    }
+    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
+    if (m == WM_KILLFOCUS) PostMessageW(fence, WM_ENDRENAME, 1, 0);
+    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, EditProc, 0);
+    return DefSubclassProc(h, m, w, l);
+}
+
+void StartRename(Fence* f) {
+    if (f->edit) return;
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    f->edit = CreateWindowExW(0, L"EDIT", f->title.c_str(), WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL, S(30),
+                              S(5), c.right - S(60), TH() - S(10), f->hwnd, nullptr, g_inst, nullptr);
+    SendMessageW(f->edit, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    SetWindowSubclass(f->edit, EditProc, 0, (DWORD_PTR)f->hwnd);
+    SetForegroundWindow(f->hwnd);
+    SetFocus(f->edit);
+    SendMessageW(f->edit, EM_SETSEL, 0, -1);
+    InvalidateRect(f->hwnd, nullptr, FALSE);
+}
+
+void EndRename(Fence* f, bool commit) {
+    if (!f->edit) return;
+    HWND e = f->edit;
+    f->edit = nullptr;
+    if (commit) {
+        wchar_t buf[256];
+        GetWindowTextW(e, buf, 256);
+        if (*buf) {
+            f->title = buf;
+            SetWindowTextW(f->hwnd, buf);
+            Save();
+        }
+    }
+    DestroyWindow(e);
+    InvalidateRect(f->hwnd, nullptr, FALSE);
+}
+
+void Paint(Fence* f, HDC dc) {
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    FillRect(dc, &c, g_brBg);
+    RECT t{0, 0, c.right, TH()};
+    FillRect(dc, &t, g_brTitle);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kText);
+    SelectObject(dc, g_bold);
+    if (!f->edit) {
+        RECT tt{S(30), 0, c.right - S(30), TH()};
+        DrawTextW(dc, f->title.c_str(), -1, &tt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    // collapse arrow
+    RECT b = ButtonRect(f->hwnd);
+    int cx = (b.left + b.right) / 2, cy = TH() / 2, a = S(4);
+    POINT tri[3];
+    if (f->collapsed) {
+        tri[0] = {cx - a / 2, cy - a}; tri[1] = {cx - a / 2, cy + a}; tri[2] = {cx + a / 2 + 1, cy};
+    } else {
+        tri[0] = {cx - a, cy - a / 2}; tri[1] = {cx + a, cy - a / 2}; tri[2] = {cx, cy + a / 2 + 1};
+    }
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, kHint);
+    Polygon(dc, tri, 3);
+
+    if (!f->collapsed) {
+        SelectObject(dc, g_font);
+        IntersectClipRect(dc, 0, TH(), c.right, c.bottom);
+        if (f->items.empty()) {
+            RECT r{0, TH(), c.right, c.bottom};
+            SetTextColor(dc, kHint);
+            DrawTextW(dc, L"Arraste ícones para cá", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        Grid g = GridOf(f);
+        SetTextColor(dc, kText);
+        for (int i = 0; i < (int)f->items.size(); ++i) {
+            RECT r = CellRect(f, g, i);
+            if (r.bottom < TH() || r.top > c.bottom) continue;
+            if (i == f->hover) {
+                RECT hr = r;
+                InflateRect(&hr, -S(2), -S(2));
+                FillRect(dc, &hr, g_brHover);
+            }
+            ImageList_Draw(g_iml, f->items[i].icon, dc, r.left + (CW() - g_iconSz) / 2, r.top + S(6), ILD_TRANSPARENT);
+            RECT tr{r.left + S(4), r.top + S(10) + g_iconSz, r.right - S(4), r.bottom - S(2)};
+            DrawTextW(dc, f->items[i].name.c_str(), -1, &tr,
+                      DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
+        }
+        SelectClipRgn(dc, nullptr);
+    }
+    FrameRect(dc, &c, g_brBorder);
+}
+
+void ItemMenu(Fence* f, int i, POINT sp) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Abrir");
+    AppendMenuW(m, MF_STRING, 2, L"Mostrar no Explorer");
+    AppendMenuW(m, MF_STRING, 3, L"Mover para a Área de Trabalho");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 4, L"Propriedades");
+    SetMenuDefaultItem(m, 1, FALSE);
+    SetForegroundWindow(f->hwnd);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, f->hwnd, nullptr);
+    DestroyMenu(m);
+    if (i >= (int)f->items.size()) return;
+    std::wstring path = f->items[i].path;
+    if (cmd == 1) ShellExecuteW(f->hwnd, nullptr, path.c_str(), nullptr, f->folder.c_str(), SW_SHOWNORMAL);
+    if (cmd == 2) ShellExecuteW(f->hwnd, nullptr, L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    if (cmd == 3) MoveFiles(f->hwnd, {path}, KnownFolder(FOLDERID_Desktop));
+    if (cmd == 4) SHObjectProperties(f->hwnd, SHOP_FILEPATH, path.c_str(), nullptr);
+}
+
+// Returns false if the fence was deleted (caller must not touch it again).
+bool FenceMenu(Fence* f, POINT sp) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Nova cerca");
+    AppendMenuW(m, MF_STRING, 2, L"Renomear");
+    AppendMenuW(m, MF_STRING, 3, f->collapsed ? L"Expandir" : L"Recolher");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 4, L"Abrir pasta da cerca");
+    AppendMenuW(m, MF_STRING, 5, L"Exibir outra pasta...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 6, L"Excluir cerca");
+    SetForegroundWindow(f->hwnd);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, f->hwnd, nullptr);
+    DestroyMenu(m);
+    switch (cmd) {
+    case 1: NewFence({sp.x + S(40), sp.y + S(40)}, true); break;
+    case 2: StartRename(f); break;
+    case 3: ToggleCollapse(f); break;
+    case 4: ShellExecuteW(f->hwnd, nullptr, f->folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case 5: {
+        BROWSEINFOW bi{};
+        bi.hwndOwner = f->hwnd;
+        bi.lpszTitle = L"Escolha a pasta exibida por esta cerca";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        if (PIDLIST_ABSOLUTE p = SHBrowseForFolderW(&bi)) {
+            wchar_t path[MAX_PATH];
+            if (SHGetPathFromIDListW(p, path)) {
+                f->folder = path;
+                Watch(f);
+                Reload(f);
+                Save();
+            }
+            CoTaskMemFree(p);
+        }
+        break;
+    }
+    case 6: {
+        size_t before = g_fences.size();
+        DeleteFence(f);
+        return g_fences.size() == before;
+    }
+    }
+    return true;
+}
+
+LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCREATE)
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+    Fence* f = FromHwnd(h);
+    if (!f) return DefWindowProcW(h, m, w, l);
+
+    switch (m) {
+    case WM_NCHITTEST: {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(h, &p);
+        RECT c;
+        GetClientRect(h, &c);
+        int b = S(6);
+        bool L = p.x < b, R = p.x >= c.right - b, T = p.y < S(3), B = p.y >= c.bottom - b;
+        if (!f->collapsed) {
+            if (T && L) return HTTOPLEFT;
+            if (T && R) return HTTOPRIGHT;
+            if (B && L) return HTBOTTOMLEFT;
+            if (B && R) return HTBOTTOMRIGHT;
+            if (T) return HTTOP;
+            if (B) return HTBOTTOM;
+        }
+        if (L) return HTLEFT;
+        if (R) return HTRIGHT;
+        RECT btn = ButtonRect(h);
+        if (p.y < TH() && !f->edit && !PtInRect(&btn, p)) return HTCAPTION;  // drag title to move
+        return HTCLIENT;
+    }
+    case WM_WINDOWPOSCHANGING: {  // always sit on the desktop, under normal windows
+        auto* wp = reinterpret_cast<WINDOWPOS*>(l);
+        wp->hwndInsertAfter = HWND_BOTTOM;
+        wp->flags &= ~SWP_NOZORDER;
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        auto* mm = reinterpret_cast<MINMAXINFO*>(l);
+        mm->ptMinTrackSize = {S(140), f->collapsed ? TH() : TH() + S(60)};
+        if (f->collapsed) mm->ptMaxTrackSize.y = TH();
+        return 0;
+    }
+    case WM_SIZE:
+        ClampScroll(f);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_EXITSIZEMOVE:
+        Save();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {  // double buffered
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT c;
+        GetClientRect(h, &c);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, c.right, c.bottom);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        Paint(f, mem);
+        BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, kText);
+        SetBkColor((HDC)w, kTitle);
+        return (LRESULT)g_brTitle;
+    case WM_MOUSEMOVE: {
+        int i = HitItem(f, {GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        if (i != f->hover) {
+            f->hover = i;
+            InvalidateRect(h, nullptr, FALSE);
+            TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        f->hover = -1;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        int i = HitItem(f, p);
+        POINT sp = p;
+        ClientToScreen(h, &sp);
+        if (i >= 0 && DragDetect(h, sp)) DragItem(f, i);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        RECT btn = ButtonRect(h);
+        if (PtInRect(&btn, p)) ToggleCollapse(f);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        int i = HitItem(f, {GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        if (i >= 0) ShellExecuteW(h, nullptr, f->items[i].path.c_str(), nullptr, f->folder.c_str(), SW_SHOWNORMAL);
+        return 0;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (w == HTCAPTION) {
+            ToggleCollapse(f);
+            return 0;
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        f->scroll -= GET_WHEEL_DELTA_WPARAM(w) * CH() / 2 / WHEEL_DELTA;
+        ClampScroll(f);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_CONTEXTMENU: {
+        POINT sp{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (l == -1) GetCursorPos(&sp);
+        POINT cp = sp;
+        ScreenToClient(h, &cp);
+        int i = HitItem(f, cp);
+        if (i >= 0) ItemMenu(f, i, sp);
+        else FenceMenu(f, sp);  // may delete f: nothing below touches it
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (w == VK_F2) StartRename(f);
+        return 0;
+    case WM_ENDRENAME:
+        EndRename(f, w != 0);
+        return 0;
+    case WM_DROPFILES: {
+        HDROP d = (HDROP)w;
+        std::vector<std::wstring> v;
+        UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n; ++i) {
+            UINT len = DragQueryFileW(d, i, nullptr, 0);
+            std::wstring s(len, L'\0');
+            DragQueryFileW(d, i, s.data(), len + 1);
+            if (!SameFolder(s, f->folder)) v.push_back(s);
+        }
+        DragFinish(d);
+        MoveFiles(h, v, f->folder);
+        return 0;
+    }
+    case WM_SHELLCHANGE:  // coalesce bursts of change events into one reload
+        SetTimer(h, 1, 150, nullptr);
+        return 0;
+    case WM_TIMER:
+        KillTimer(h, 1);
+        Reload(f);
+        return 0;
+    case WM_DESTROY:
+        GetWindowRect(h, &f->rc);
+        if (f->notify) SHChangeNotifyDeregister(f->notify);
+        f->notify = 0;
+        f->hwnd = f->edit = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// ---------- tray ----------
+
+void AddTrayIcon() {
+    NOTIFYICONDATAW n{};
+    n.cbSize = sizeof n;
+    n.hWnd = g_tray;
+    n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    n.uCallbackMessage = WM_TRAY;
+    n.hIcon = g_iconSm;
+    lstrcpynW(n.szTip, kAppName, ARRAYSIZE(n.szTip));
+    Shell_NotifyIconW(NIM_ADD, &n);
+}
+
+bool IsAutostart() {
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+void SetAutostart(bool on) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (on) {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring v = L"\"" + std::wstring(exe) + L"\"";
+        RegSetValueExW(k, kAppName, 0, REG_SZ, (const BYTE*)v.c_str(), DWORD((v.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, kAppName);
+    }
+    RegCloseKey(k);
+}
+
+void SetVisible(bool v) {
+    g_visible = v;
+    for (auto* f : g_fences)
+        if (f->hwnd) ShowWindow(f->hwnd, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+}
+
+POINT WorkAreaCenter() {
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    return {(wa.left + wa.right) / 2, (wa.top + wa.bottom) / 3};
+}
+
+void TrayMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Nova cerca");
+    AppendMenuW(m, MF_STRING, 2, g_visible ? L"Ocultar cercas" : L"Mostrar cercas");
+    AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), 3, L"Iniciar com o Windows");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 4, L"Sair");
+    POINT p;
+    GetCursorPos(&p);
+    SetForegroundWindow(g_tray);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_tray, nullptr);
+    DestroyMenu(m);
+    if (cmd == 1) { SetVisible(true); NewFence(WorkAreaCenter(), true); }
+    if (cmd == 2) SetVisible(!g_visible);
+    if (cmd == 3) SetAutostart(!IsAutostart());
+    if (cmd == 4) DestroyWindow(g_tray);
+}
+
+LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == g_taskbarCreated && m) {  // Explorer restarted: restore tray icon and any fence it took down
+        AddTrayIcon();
+        HWND progman = FindWindowW(L"Progman", nullptr);
+        for (auto* f : g_fences) {
+            if (f->hwnd && IsWindow(f->hwnd)) SetWindowLongPtrW(f->hwnd, GWLP_HWNDPARENT, (LONG_PTR)progman);
+            else CreateFenceWindow(f);
+        }
+        return 0;
+    }
+    switch (m) {
+    case WM_TRAY:
+        if (LOWORD(l) == WM_RBUTTONUP) TrayMenu();
+        if (LOWORD(l) == WM_LBUTTONDBLCLK) SetVisible(!g_visible);
+        return 0;
+    case WM_QUERYENDSESSION:
+        Save();
+        return TRUE;
+    case WM_DESTROY: {
+        Save();
+        NOTIFYICONDATAW n{};
+        n.cbSize = sizeof n;
+        n.hWnd = h;
+        n.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &n);
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void Load() {
+    const wchar_t* ini = g_ini.c_str();
+    int n = GetPrivateProfileIntW(L"General", L"Count", 0, ini);
+    for (int i = 0; i < n; ++i) {
+        std::wstring s = L"Fence" + std::to_wstring(i);
+        wchar_t buf[1024];
+        auto* f = new Fence;
+        GetPrivateProfileStringW(s.c_str(), L"Title", L"Cerca", buf, 1024, ini);
+        f->title = buf;
+        GetPrivateProfileStringW(s.c_str(), L"Folder", L"", buf, 1024, ini);
+        f->folder = *buf ? buf : UniqueFolder(f->title);
+        SHCreateDirectoryExW(nullptr, f->folder.c_str(), nullptr);  // recreate if it was removed
+        int x = GetPrivateProfileIntW(s.c_str(), L"X", 100, ini), y = GetPrivateProfileIntW(s.c_str(), L"Y", 100, ini);
+        int wdt = std::max(S(140), (int)GetPrivateProfileIntW(s.c_str(), L"W", S(360), ini));
+        f->expandedH = std::max(TH() + S(60), (int)GetPrivateProfileIntW(s.c_str(), L"H", S(240), ini));
+        f->collapsed = GetPrivateProfileIntW(s.c_str(), L"Collapsed", 0, ini) != 0;
+        f->rc = {x, y, x + wdt, y + (f->collapsed ? TH() : f->expandedH)};
+        if (!MonitorFromRect(&f->rc, MONITOR_DEFAULTTONULL))  // monitor gone: bring it back on screen
+            OffsetRect(&f->rc, 100 - f->rc.left, 100 - f->rc.top);
+        g_fences.push_back(f);
+        CreateFenceWindow(f);
+    }
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
+    CreateMutexW(nullptr, TRUE, L"Local\\FencesX.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    OleInitialize(nullptr);
+    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    g_inst = hi;
+
+    HDC dc = GetDC(nullptr);
+    g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(nullptr, dc);
+    NONCLIENTMETRICSW ncm{};
+    ncm.cbSize = sizeof ncm;
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
+    g_bold = CreateFontIndirectW(&ncm.lfMessageFont);
+    g_brBg = CreateSolidBrush(kBg);
+    g_brTitle = CreateSolidBrush(kTitle);
+    g_brHover = CreateSolidBrush(kHover);
+    g_brBorder = CreateSolidBrush(kBorder);
+
+    SHFILEINFOW sfi{};
+    g_iml = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
+    int ih = 0;
+    ImageList_GetIconSize(g_iml, &g_iconSz, &ih);
+    g_icon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    g_iconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
+    g_root = KnownFolder(FOLDERID_Profile) + L"\\FencesX";
+    SHCreateDirectoryExW(nullptr, g_root.c_str(), nullptr);
+    std::wstring cfg = KnownFolder(FOLDERID_RoamingAppData) + L"\\FencesX";
+    SHCreateDirectoryExW(nullptr, cfg.c_str(), nullptr);
+    g_ini = cfg + L"\\fencesx.ini";
+
+    WNDCLASSEXW wc{sizeof wc};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = FenceProc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = g_icon;
+    wc.lpszClassName = kFenceClass;
+    RegisterClassExW(&wc);
+    wc.style = 0;
+    wc.lpfnWndProc = TrayProc;
+    wc.lpszClassName = kTrayClass;
+    RegisterClassExW(&wc);
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    // A hidden top-level window (not message-only) so it receives the TaskbarCreated broadcast.
+    g_tray = CreateWindowExW(0, kTrayClass, kAppName, WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, hi, nullptr);
+    AddTrayIcon();
+    Load();
+    if (g_fences.empty()) NewFence(WorkAreaCenter(), false);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    OleUninitialize();
+    return 0;
+}
