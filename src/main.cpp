@@ -405,7 +405,7 @@ void ApplyGlass(HWND h) {
     using SetWCA = BOOL(WINAPI*)(HWND, CompositionData*);
     static auto set = (SetWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
     if (set) {
-        AccentPolicy a{4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 2, 0x10201010 /*AABBGGRR: faint tint*/, 0};
+        AccentPolicy a{4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 2, 0x99202020 /*AABBGGRR: Windows 11 dark acrylic tint*/, 0};
         CompositionData d{19 /*WCA_ACCENT_POLICY*/, &a, sizeof a};
         set(h, &d);
     }
@@ -440,21 +440,11 @@ D2D1_RECT_F RF(const RECT& r) { return D2D1::RectF((float)r.left, (float)r.top, 
 // White text with a soft dark shadow so it reads on any wallpaper.
 void GlassText(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstring& s, IDWriteTextFormat* fmt,
                D2D1_RECT_F r, float alpha = 1.f) {
-    br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f * alpha));
+    br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f * alpha));
     rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, D2D1::RectF(r.left + 1, r.top + 1, r.right + 1, r.bottom + 1), br,
                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
     br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
     rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-
-ID2D1LinearGradientBrush* Gradient(ID2D1RenderTarget* rt, float h, float a0, float a1) {
-    D2D1_GRADIENT_STOP st[2] = {{0.f, D2D1::ColorF(1, 1, 1, a0)}, {1.f, D2D1::ColorF(1, 1, 1, a1)}};
-    ID2D1GradientStopCollection* sc = nullptr;
-    ID2D1LinearGradientBrush* b = nullptr;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(st, 2, &sc)))
-        rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, h}), sc, &b);
-    SafeRelease(sc);
-    return b;
 }
 
 void Paint(Fence* f) {
@@ -473,45 +463,43 @@ void Paint(Fence* f) {
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
     ID2D1SolidColorBrush* br = nullptr;
-    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.20f), &br);
-    ID2D1LinearGradientBrush* sheen = Gradient(rt, H, 0.20f, 0.04f);  // light from above
-    ID2D1LinearGradientBrush* rim = Gradient(rt, H, 0.60f, 0.12f);    // bright top edge, fading down
-    if (br && sheen && rim) {
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.10f), &br);
+    if (br) {
         D2D1_ROUNDED_RECT body{D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R, R};
-        rt->FillRoundedRectangle(body, br);  // slight dark base keeps labels legible
-        rt->FillRoundedRectangle(body, sheen);
-        rt->DrawRoundedRectangle(body, rim, 1.f);
+        rt->FillRoundedRectangle(body, br);  // flat Fluent card over the acrylic blur
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+        rt->DrawRoundedRectangle(body, br, 1.f);  // hairline stroke
 
         if (!f->edit)
-            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(32), 0, W - S(32), th));
+            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(14), 0, W - S(34), th), 0.95f);
         // collapse chevron
         RECT b = CollapseRect(f->hwnd);
         float cx = (b.left + b.right) / 2.f, cy = th / 2.f, a = (float)S(4);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f));
         if (f->collapsed) {
-            rt->DrawLine({cx - a / 2, cy - a}, {cx + a / 2, cy}, br, 1.6f);
-            rt->DrawLine({cx + a / 2, cy}, {cx - a / 2, cy + a}, br, 1.6f);
+            rt->DrawLine({cx - a / 2, cy - a}, {cx + a / 2, cy}, br, 1.3f);
+            rt->DrawLine({cx + a / 2, cy}, {cx - a / 2, cy + a}, br, 1.3f);
         } else {
-            rt->DrawLine({cx - a, cy - a / 2}, {cx, cy + a / 2}, br, 1.6f);
-            rt->DrawLine({cx, cy + a / 2}, {cx + a, cy - a / 2}, br, 1.6f);
+            rt->DrawLine({cx - a, cy - a / 2}, {cx, cy + a / 2}, br, 1.3f);
+            rt->DrawLine({cx, cy + a / 2}, {cx + a, cy - a / 2}, br, 1.3f);
         }
 
         if (!f->collapsed) {
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f));
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
             rt->DrawLine({R, th}, {W - R, th}, br, 1.f);
             rt->PushAxisAlignedClip(D2D1::RectF(0, th + 1, W, H - 1), D2D1_ANTIALIAS_MODE_ALIASED);
             if (f->items.empty())
-                GlassText(rt, br, L"Arraste ícones para cá", g_tfHint, D2D1::RectF(0, th, W, H), 0.7f);
+                GlassText(rt, br, L"Arraste ícones para cá", g_tfHint, D2D1::RectF(0, th, W, H), 0.5f);
             Grid g = GridOf(f);
             for (int i = 0; i < (int)f->items.size(); ++i) {
                 RECT r = CellRect(f, g, i);
                 if (r.bottom < TH() || r.top > c.bottom) continue;
                 Item& it = f->items[i];
                 if (i == f->hover) {
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f));
                     D2D1_RECT_F hr = RF(r);
                     hr = D2D1::RectF(hr.left + S(3), hr.top + S(3), hr.right - S(3), hr.bottom - S(3));
-                    rt->FillRoundedRectangle({hr, (float)S(8), (float)S(8)}, br);
+                    rt->FillRoundedRectangle({hr, (float)S(6), (float)S(6)}, br);
                 }
                 if (!it.bmp) it.bmp = IconBitmap(rt, it.icon);
                 if (it.bmp) {
@@ -525,8 +513,6 @@ void Paint(Fence* f) {
             rt->PopAxisAlignedClip();
         }
     }
-    SafeRelease(rim);
-    SafeRelease(sheen);
     SafeRelease(br);
     if (rt->EndDraw() == D2DERR_RECREATE_TARGET) ReleaseTarget(f);  // GPU reset: rebuilt on next paint
 }
@@ -1067,8 +1053,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, L"Não foi possível iniciar a renderização gráfica (Direct2D).", kAppName, MB_ICONERROR);
         return 1;
     }
-    auto format = [&](IDWriteTextFormat** out, float px, DWRITE_FONT_WEIGHT weight, bool wrap) {
-        g_dw->CreateTextFormat(ncm.lfMessageFont.lfFaceName, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+    auto family = [&](const wchar_t* want) -> const wchar_t* {  // Segoe UI Variable on Windows 11, else the UI font
+        IDWriteFontCollection* fc = nullptr;
+        UINT32 idx;
+        BOOL found = FALSE;
+        if (SUCCEEDED(g_dw->GetSystemFontCollection(&fc, FALSE))) fc->FindFamilyName(want, &idx, &found);
+        SafeRelease(fc);
+        return found ? want : ncm.lfMessageFont.lfFaceName;
+    };
+    auto format = [&](IDWriteTextFormat** out, const wchar_t* face, float px, DWRITE_FONT_WEIGHT weight, bool wrap) {
+        g_dw->CreateTextFormat(family(face), nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                                DWRITE_FONT_STRETCH_NORMAL, px, L"", out);
         IDWriteTextFormat* t = *out;
         t->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1080,9 +1074,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         t->SetTrimming(&trim, dots);
         SafeRelease(dots);
     };
-    format(&g_tfTitle, (float)S(13), DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
-    format(&g_tfItem, (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, true);
-    format(&g_tfHint, (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, false);
+    format(&g_tfTitle, L"Segoe UI Variable Display", (float)S(13), DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+    g_tfTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    format(&g_tfItem, L"Segoe UI Variable Text", (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, true);
+    format(&g_tfHint, L"Segoe UI Variable Text", (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, false);
 
     SHFILEINFOW sfi{};
     g_iml = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);

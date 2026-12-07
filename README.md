@@ -6,7 +6,7 @@ Projeto original e independente, sem relação com nenhum produto comercial.
 
 ## Recursos
 
-- Visual de vidro translúcido: fundo desfocado (acrílico), cantos arredondados, brilho suave.
+- Visual moderno no estilo Windows 11: acrílico escuro com desfoque, cantos arredondados, borda fina e fonte Segoe UI Variable.
 - Cercas na Área de Trabalho: mover (arraste o título), redimensionar (bordas), renomear (duplo clique no título), recolher/expandir (seta), remover (botão direito > Remover cerca).
 - Arraste ícones da Área de Trabalho para uma cerca; arraste da cerca para a Área de Trabalho, Explorer ou outra cerca.
 - Reorganize os ícones arrastando-os para outra posição dentro da cerca; a ordem é salva.
