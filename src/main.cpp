@@ -43,9 +43,18 @@ struct Item {
     ID2D1Bitmap* bmp = nullptr;  // cached icon for this fence's render target
 };
 
+struct Tab {
+    std::wstring title, folder;
+    std::vector<std::wstring> order;
+};
+
 struct Fence {
     HWND hwnd = nullptr, edit = nullptr;
+    // The active tab lives in title/folder/order; a second tab, if any, waits in `other`.
     std::wstring title, folder;
+    Tab other;
+    bool twoTabs = false;
+    int activeIdx = 0;  // which tab (0 = left, 1 = right) is the active one
     RECT rc{};
     bool collapsed = false;
     ID2D1HwndRenderTarget* rt = nullptr;
@@ -74,7 +83,7 @@ std::string g_updTag, g_updUrl;  // set when a newer release is available
 bool g_manualCheck = false, g_downloading = false;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
-int TH() { return S(28); }
+int TH() { return S(34); }
 int PAD() { return S(6); }
 int CW() { return S(84); }
 int CH() { return g_iconSz + S(48); }
@@ -107,14 +116,21 @@ void Save() {
         if (f->hwnd) GetWindowRect(f->hwnd, &f->rc);
         if (!f->collapsed) f->expandedH = f->rc.bottom - f->rc.top;
         std::wstring s = L"Fence" + std::to_wstring(i);
-        put(s, L"Title", f->title);
-        put(s, L"Folder", f->folder);
+        Tab cur{f->title, f->folder, f->order};
+        const Tab& t0 = f->activeIdx == 0 ? cur : f->other;
+        const Tab& t1 = f->activeIdx == 0 ? f->other : cur;
+        put(s, L"Title", t0.title);
+        put(s, L"Folder", t0.folder);
+        put(s, L"Order", JoinOrder(t0.order));
+        put(s, L"Title2", f->twoTabs ? t1.title : L"");
+        put(s, L"Folder2", f->twoTabs ? t1.folder : L"");
+        put(s, L"Order2", f->twoTabs ? JoinOrder(t1.order) : L"");
+        put(s, L"ActiveTab", std::to_wstring(f->twoTabs ? f->activeIdx : 0));
         put(s, L"X", std::to_wstring(f->rc.left));
         put(s, L"Y", std::to_wstring(f->rc.top));
         put(s, L"W", std::to_wstring(f->rc.right - f->rc.left));
         put(s, L"H", std::to_wstring(f->expandedH));
         put(s, L"Collapsed", f->collapsed ? L"1" : L"0");
-        put(s, L"Order", JoinOrder(f->order));
     }
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, tmp.c_str());  // flush
     MoveFileExW(tmp.c_str(), g_ini.c_str(), MOVEFILE_REPLACE_EXISTING);   // atomic replace: no half-written layout
@@ -295,25 +311,71 @@ void ToggleCollapse(Fence* f) {
     Save();
 }
 
-void DeleteFence(Fence* f) {
+// Asks what to do with the active tab's items before it goes away. False = user cancelled.
+bool ReleaseFolder(Fence* f, const wchar_t* what) {
     if (!IsManaged(f) || f->items.empty()) {
-        std::wstring q = L"Remover a cerca \"" + f->title + L"\"?" +
+        std::wstring q = std::wstring(L"Remover ") + what + L" \"" + f->title + L"\"?" +
                          (IsManaged(f) ? L"" : L"\n\nOs arquivos da pasta exibida não são alterados.");
-        if (MessageBoxW(f->hwnd, q.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        if (MessageBoxW(f->hwnd, q.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
     } else {
-        int r = MessageBoxW(f->hwnd,
-                            L"Mover os itens desta cerca de volta para a Área de Trabalho?\n\n"
-                            L"Sim: move os itens para a Área de Trabalho.\n"
-                            L"Não: os itens ficam na pasta da cerca.",
-                            kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
-        if (r == IDCANCEL) return;
+        std::wstring q = L"Mover os itens de \"" + f->title +
+                         L"\" de volta para a Área de Trabalho?\n\n"
+                         L"Sim: move os itens para a Área de Trabalho.\n"
+                         L"Não: os itens ficam na pasta.";
+        int r = MessageBoxW(f->hwnd, q.c_str(), kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return false;
         if (r == IDYES) {
             std::vector<std::wstring> v;
             for (auto& it : f->items) v.push_back(it.path);
-            if (!MoveFiles(f->hwnd, v, KnownFolder(FOLDERID_Desktop))) return;
+            if (!MoveFiles(f->hwnd, v, KnownFolder(FOLDERID_Desktop))) return false;
         }
     }
     if (IsManaged(f)) RemoveDirectoryW(f->folder.c_str());  // only succeeds if empty
+    return true;
+}
+
+void SwitchTab(Fence* f) {
+    std::swap(f->title, f->other.title);
+    std::swap(f->folder, f->other.folder);
+    std::swap(f->order, f->other.order);
+    f->activeIdx ^= 1;
+    f->scroll = 0;
+    SetWindowTextW(f->hwnd, f->title.c_str());
+    Watch(f);
+    Reload(f);
+}
+
+void AddTab(Fence* f) {
+    if (f->twoTabs) return;
+    f->twoTabs = true;
+    f->other = {L"Nova aba", UniqueFolder(L"Nova aba"), {}};
+    SwitchTab(f);  // new tab sits on the right and becomes active
+    Save();
+    StartRename(f);
+}
+
+// Removes the active tab; the other one stays as the fence's only tab.
+void RemoveTab(Fence* f) {
+    if (!f->twoTabs || !ReleaseFolder(f, L"a aba")) return;
+    SwitchTab(f);
+    f->twoTabs = false;
+    f->activeIdx = 0;
+    f->other = {};
+    Save();
+}
+
+void DeleteFence(Fence* f) {
+    if (!ReleaseFolder(f, L"a cerca")) return;
+    if (f->twoTabs) {  // the second tab's items get the same question
+        SwitchTab(f);
+        f->twoTabs = false;
+        if (!ReleaseFolder(f, L"a aba")) {
+            f->activeIdx = 0;
+            f->other = {};
+            Save();
+            return;
+        }
+    }
     if (f->notify) SHChangeNotifyDeregister(f->notify);
     f->notify = 0;
     HWND h = f->hwnd;
@@ -321,6 +383,25 @@ void DeleteFence(Fence* f) {
     DestroyWindow(h);
     delete f;
     Save();
+}
+
+// Header rect of tab k (0 = left, 1 = right), or of the only tab. The chevron keeps the right corner.
+RECT TabRect(Fence* f, int k) {
+    RECT c;
+    GetClientRect(f->hwnd, &c);
+    int l = S(6), r = c.right - S(34);
+    if (!f->twoTabs) return {S(34), 0, r, TH()};
+    int mid = (l + r) / 2;
+    return k == 0 ? RECT{l, 0, mid, TH()} : RECT{mid, 0, r, TH()};
+}
+
+int TabAt(Fence* f, POINT p) {
+    if (!f->twoTabs || p.y >= TH()) return -1;
+    for (int k = 0; k < 2; ++k) {
+        RECT r = TabRect(f, k);
+        if (PtInRect(&r, p)) return k;
+    }
+    return -1;
 }
 
 // Title-bar collapse chevron.
@@ -346,10 +427,10 @@ LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PT
 // z-order and drawn with alpha, which a child EDIT control can't take part in.
 void StartRename(Fence* f) {
     if (f->edit) return;
-    RECT r;
-    GetWindowRect(f->hwnd, &r);
+    RECT r = TabRect(f, f->activeIdx);
+    MapWindowPoints(f->hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
     f->edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", f->title.c_str(), WS_POPUP | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL,
-                              r.left + S(32), r.top + S(4), (r.right - r.left) - S(64), TH() - S(8), f->hwnd, nullptr,
+                              r.left + S(4), r.top + S(6), (r.right - r.left) - S(8), TH() - S(12), f->hwnd, nullptr,
                               g_inst, nullptr);
     if (!f->edit) return;
     SendMessageW(f->edit, WM_SETFONT, (WPARAM)g_bold, TRUE);
@@ -447,6 +528,26 @@ void GlassText(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstri
     rt->DrawText(s.c_str(), (UINT32)s.size(), fmt, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+// Folder glyph + name, centred together in `r`.
+void HeaderLabel(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const std::wstring& text, D2D1_RECT_F r, float alpha) {
+    float g = (float)S(15), gap = (float)S(7), maxW = std::max(1.f, r.right - r.left - g - gap - S(8));
+    IDWriteTextLayout* lay = nullptr;
+    if (FAILED(g_dw->CreateTextLayout(text.c_str(), (UINT32)text.size(), g_tfTitle, maxW, r.bottom - r.top, &lay))) return;
+    DWRITE_TEXT_METRICS tm{};
+    lay->GetMetrics(&tm);
+    float tw = std::min(tm.width, maxW), x = (r.left + r.right - (g + gap + tw)) / 2, cy = (r.top + r.bottom) / 2;
+    br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
+    float y = cy - g * 0.42f;  // folder: small tab on top of a rounded body
+    rt->FillRoundedRectangle({D2D1::RectF(x, y, x + g * 0.45f, y + g * 0.3f), g * 0.1f, g * 0.1f}, br);
+    rt->FillRoundedRectangle({D2D1::RectF(x, y + g * 0.16f, x + g, y + g * 0.84f), g * 0.12f, g * 0.12f}, br);
+    D2D1_POINT_2F at{x + g + gap - tm.left, r.top};
+    br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f * alpha));
+    rt->DrawTextLayout({at.x + 1, at.y + 1}, lay, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
+    rt->DrawTextLayout(at, lay, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    lay->Release();
+}
+
 void Paint(Fence* f) {
     RECT c;
     GetClientRect(f->hwnd, &c);
@@ -470,8 +571,17 @@ void Paint(Fence* f) {
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
         rt->DrawRoundedRectangle(body, br, 1.f);  // hairline stroke
 
-        if (!f->edit)
-            GlassText(rt, br, f->title, g_tfTitle, D2D1::RectF((float)S(14), 0, W - S(34), th), 0.95f);
+        for (int k = 0; k < (f->twoTabs ? 2 : 1); ++k) {
+            bool active = !f->twoTabs || k == f->activeIdx;
+            RECT tr = TabRect(f, k);
+            if (f->twoTabs && active) {  // highlighted pill behind the active tab
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+                rt->FillRoundedRectangle({D2D1::RectF(tr.left + 0.f, tr.top + (float)S(4), tr.right + 0.f, tr.bottom - (float)S(3)),
+                                          (float)S(6), (float)S(6)}, br);
+            }
+            if (active && f->edit) continue;
+            HeaderLabel(rt, br, active ? f->title : f->other.title, RF(tr), active ? 0.95f : 0.45f);
+        }
         // collapse chevron
         RECT b = CollapseRect(f->hwnd);
         float cx = (b.left + b.right) / 2.f, cy = th / 2.f, a = (float)S(4);
@@ -546,6 +656,8 @@ bool FenceMenu(Fence* f, POINT sp) {
     AppendMenuW(m, MF_STRING, 4, L"Abrir pasta da cerca");
     AppendMenuW(m, MF_STRING, 5, L"Exibir outra pasta...");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (f->twoTabs) AppendMenuW(m, MF_STRING, 8, (L"Remover aba \"" + f->title + L"\"").c_str());
+    else AppendMenuW(m, MF_STRING, 7, L"Adicionar aba");
     AppendMenuW(m, MF_STRING, 6, L"Remover cerca");
     SetForegroundWindow(f->hwnd);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, f->hwnd, nullptr);
@@ -558,7 +670,7 @@ bool FenceMenu(Fence* f, POINT sp) {
     case 5: {
         BROWSEINFOW bi{};
         bi.hwndOwner = f->hwnd;
-        bi.lpszTitle = L"Escolha a pasta exibida por esta cerca";
+        bi.lpszTitle = L"Escolha a pasta exibida nesta aba";
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         if (PIDLIST_ABSOLUTE p = SHBrowseForFolderW(&bi)) {
             wchar_t path[MAX_PATH];
@@ -572,6 +684,8 @@ bool FenceMenu(Fence* f, POINT sp) {
         }
         break;
     }
+    case 7: AddTab(f); break;
+    case 8: RemoveTab(f); break;
     case 6: {
         size_t before = g_fences.size();
         DeleteFence(f);
@@ -673,6 +787,22 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i >= 0) ShellExecuteW(h, nullptr, f->items[i].path.c_str(), nullptr, f->folder.c_str(), SW_SHOWNORMAL);
         return 0;
     }
+    case WM_NCLBUTTONDOWN:
+        if (w == HTCAPTION && f->twoTabs) {
+            RECT before, after;
+            GetWindowRect(h, &before);
+            DefWindowProcW(h, m, w, l);  // runs the move loop until the button is released
+            GetWindowRect(h, &after);
+            POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(h, &p);  // window didn't move, so the client mapping is unchanged
+            int k = TabAt(f, p);
+            if (EqualRect(&before, &after) && k >= 0 && k != f->activeIdx) {
+                SwitchTab(f);
+                Save();
+            }
+            return 0;
+        }
+        break;
     case WM_NCLBUTTONDBLCLK:
         if (w == HTCAPTION) {  // double-click the title to rename
             StartRename(f);
@@ -1020,6 +1150,22 @@ void Load() {
         std::vector<wchar_t> ord(32768);
         GetPrivateProfileStringW(s.c_str(), L"Order", L"", ord.data(), (DWORD)ord.size(), ini);
         f->order = SplitOrder(ord.data());
+        GetPrivateProfileStringW(s.c_str(), L"Folder2", L"", buf, 1024, ini);
+        if (*buf) {
+            f->twoTabs = true;
+            f->other.folder = buf;
+            SHCreateDirectoryExW(nullptr, buf, nullptr);
+            GetPrivateProfileStringW(s.c_str(), L"Title2", L"Aba", buf, 1024, ini);
+            f->other.title = buf;
+            GetPrivateProfileStringW(s.c_str(), L"Order2", L"", ord.data(), (DWORD)ord.size(), ini);
+            f->other.order = SplitOrder(ord.data());
+            if (GetPrivateProfileIntW(s.c_str(), L"ActiveTab", 0, ini) == 1) {  // make the right tab the live one
+                std::swap(f->title, f->other.title);
+                std::swap(f->folder, f->other.folder);
+                std::swap(f->order, f->other.order);
+                f->activeIdx = 1;
+            }
+        }
         f->rc = {x, y, x + wdt, y + (f->collapsed ? TH() : f->expandedH)};
         if (!MonitorFromRect(&f->rc, MONITOR_DEFAULTTONULL))  // monitor gone: bring it back on screen
             OffsetRect(&f->rc, 100 - f->rc.left, 100 - f->rc.top);
@@ -1074,7 +1220,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         t->SetTrimming(&trim, dots);
         SafeRelease(dots);
     };
-    format(&g_tfTitle, L"Segoe UI Variable Display", (float)S(13), DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+    format(&g_tfTitle, L"Segoe UI Variable Display", (float)S(15), DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
     g_tfTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     format(&g_tfItem, L"Segoe UI Variable Text", (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, true);
     format(&g_tfHint, L"Segoe UI Variable Text", (float)S(12), DWRITE_FONT_WEIGHT_NORMAL, false);
