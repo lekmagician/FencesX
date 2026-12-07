@@ -668,13 +668,16 @@ bool FenceMenu(Fence* f, POINT sp) {
     case 3: ToggleCollapse(f); break;
     case 4: ShellExecuteW(f->hwnd, nullptr, f->folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
     case 5: {
-        BROWSEINFOW bi{};
-        bi.hwndOwner = f->hwnd;
-        bi.lpszTitle = L"Escolha a pasta exibida nesta aba";
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        if (PIDLIST_ABSOLUTE p = SHBrowseForFolderW(&bi)) {
-            wchar_t path[MAX_PATH];
-            if (SHGetPathFromIDListW(p, path)) {
+        IFileOpenDialog* dlg = nullptr;  // modern Explorer-style folder picker
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+            DWORD opts = 0;
+            dlg->GetOptions(&opts);
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+            dlg->SetTitle(L"Escolha a pasta exibida nesta aba");
+            IShellItem* item = nullptr;
+            PWSTR path = nullptr;
+            if (SUCCEEDED(dlg->Show(f->hwnd)) && SUCCEEDED(dlg->GetResult(&item)) &&
+                SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
                 f->folder = path;
                 f->title = PathFindFileNameW(path);  // start with the folder's name; rename any time
                 SetWindowTextW(f->hwnd, f->title.c_str());
@@ -682,7 +685,9 @@ bool FenceMenu(Fence* f, POINT sp) {
                 Reload(f);
                 Save();
             }
-            CoTaskMemFree(p);
+            CoTaskMemFree(path);
+            SafeRelease(item);
+            dlg->Release();
         }
         break;
     }
