@@ -12,11 +12,13 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <winhttp.h>
 
 #include <string>
 #include <vector>
 
 #include "core.h"
+#include "version.h"
 
 namespace {
 
@@ -24,7 +26,11 @@ const wchar_t kAppName[] = L"FencesX";
 const wchar_t kFenceClass[] = L"FencesX.Fence";
 const wchar_t kTrayClass[] = L"FencesX.Tray";
 const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const UINT WM_TRAY = WM_APP + 1, WM_SHELLCHANGE = WM_APP + 2, WM_ENDRENAME = WM_APP + 3;
+const UINT WM_TRAY = WM_APP + 1, WM_SHELLCHANGE = WM_APP + 2, WM_ENDRENAME = WM_APP + 3, WM_UPDATE = WM_APP + 4;
+const wchar_t kReleaseApi[] = L"https://api.github.com/repos/lekmagician/FencesX/releases/latest";
+const char kDownloadPrefix[] = "https://github.com/lekmagician/FencesX/releases/download/";
+const char kSetupName[] = "FencesX-Setup.exe";
+const UINT kCheckDelayMs = 30 * 1000, kCheckEveryMs = 24 * 60 * 60 * 1000;
 const COLORREF kBg = RGB(24, 26, 31), kTitle = RGB(38, 42, 50), kHover = RGB(62, 80, 108),
                kBorder = RGB(72, 78, 90), kText = RGB(236, 236, 236), kHint = RGB(140, 144, 152);
 
@@ -55,6 +61,8 @@ UINT g_taskbarCreated;
 bool g_visible = true;
 std::wstring g_root, g_ini;
 std::vector<Fence*> g_fences;
+std::string g_updTag, g_updUrl;  // set when a newer release is available
+bool g_manualCheck = false, g_downloading = false;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
 int TH() { return S(28); }
@@ -613,6 +621,139 @@ LRESULT CALLBACK FenceProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// ---------- updates (GitHub Releases; installs only when the user clicks) ----------
+
+std::wstring Widen(const std::string& s) {
+    std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), (int)w.size());
+    return w;
+}
+
+// HTTPS GET into memory; WinHTTP follows GitHub's redirect to its download CDN.
+bool HttpGet(const std::wstring& url, std::string& out) {
+    wchar_t host[256], path[2048];
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = ARRAYSIZE(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = ARRAYSIZE(path);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
+    HINTERNET s = WinHttpOpen(L"FencesX-Updater/" FENCESX_VERSION_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    HINTERNET c = s ? WinHttpConnect(s, host, uc.nPort, 0) : nullptr;
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         WINHTTP_FLAG_SECURE)
+                    : nullptr;
+    bool ok = r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+              WinHttpReceiveResponse(r, nullptr);
+    DWORD status = 0, sz = sizeof status;
+    if (ok)
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                            &status, &sz, WINHTTP_NO_HEADER_INDEX);
+    ok = ok && status == 200;
+    out.clear();
+    for (DWORD n = 0; ok && WinHttpQueryDataAvailable(r, &n) && n;) {
+        size_t o = out.size();
+        out.resize(o + n);
+        DWORD got = 0;
+        ok = WinHttpReadData(r, &out[o], n, &got) != 0;
+        out.resize(o + got);
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return ok;
+}
+
+struct UpdateResult {
+    std::string tag, url;  // check result
+    std::wstring file;     // downloaded installer
+};
+
+DWORD WINAPI CheckThread(LPVOID) {
+    auto* u = new UpdateResult;
+    std::string json;
+    if (HttpGet(kReleaseApi, json)) {
+        u->tag = JsonString(json, "tag_name");
+        u->url = AssetUrl(json, kSetupName);
+    }
+    PostMessageW(g_tray, WM_UPDATE, 0, (LPARAM)u);
+    return 0;
+}
+
+DWORD WINAPI DownloadThread(LPVOID arg) {
+    auto* u = static_cast<UpdateResult*>(arg);  // owns a copy of tag/url: no shared state with the UI thread
+    std::string data;
+    if (HttpGet(Widen(u->url), data) && data.size() > 2 && data[0] == 'M' && data[1] == 'Z') {  // a real .exe
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring file = std::wstring(tmp) + L"FencesX-Setup-" + Widen(u->tag) + L".exe";
+        HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        DWORD n = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            if (WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size()) u->file = file;
+            CloseHandle(h);
+        }
+    }
+    PostMessageW(g_tray, WM_UPDATE, 1, (LPARAM)u);
+    return 0;
+}
+
+void CheckForUpdates(bool manual) {
+    g_manualCheck = manual;
+    if (HANDLE t = CreateThread(nullptr, 0, CheckThread, nullptr, 0, nullptr)) CloseHandle(t);
+}
+
+void ShowBalloon(const std::wstring& title, const std::wstring& text) {
+    NOTIFYICONDATAW n{};
+    n.cbSize = sizeof n;
+    n.hWnd = g_tray;
+    n.uID = 1;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO;
+    lstrcpynW(n.szInfoTitle, title.c_str(), ARRAYSIZE(n.szInfoTitle));
+    lstrcpynW(n.szInfo, text.c_str(), ARRAYSIZE(n.szInfo));
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+// Only ever runs after the user clicked "install".
+void InstallUpdate() {
+    if (g_updUrl.empty() || g_downloading) return;
+    std::wstring q = L"Instalar o FencesX " + Widen(g_updTag) + L" agora?\n\nO FencesX será fechado e reaberto após a atualização.";
+    if (MessageBoxW(g_tray, q.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) return;
+    auto* job = new UpdateResult{g_updTag, g_updUrl, L""};
+    g_downloading = true;
+    if (HANDLE t = CreateThread(nullptr, 0, DownloadThread, job, 0, nullptr)) CloseHandle(t);
+    else g_downloading = false, delete job;
+}
+
+void OnUpdateMessage(WPARAM w, UpdateResult* u) {
+    if (w == 0) {  // check finished
+        bool valid = !u->url.empty() && u->url.rfind(kDownloadPrefix, 0) == 0;  // only our own GitHub releases
+        if (valid && IsNewerVersion(u->tag, FENCESX_VERSION)) {
+            bool isNew = u->tag != g_updTag;
+            g_updTag = u->tag;
+            g_updUrl = u->url;
+            if (isNew || g_manualCheck)
+                ShowBalloon(L"Nova versão do FencesX: " + Widen(u->tag), L"Clique aqui para instalar.");
+        } else if (g_manualCheck) {
+            MessageBoxW(g_tray, u->tag.empty() ? L"Não foi possível verificar atualizações agora." : L"Você já tem a versão mais recente.",
+                        kAppName, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        }
+        g_manualCheck = false;
+    } else {  // download finished
+        g_downloading = false;
+        if (u->file.empty() ||
+            (INT_PTR)ShellExecuteW(nullptr, L"open", u->file.c_str(), L"/SILENT /SUPPRESSMSGBOXES /NORESTART", nullptr,
+                                   SW_SHOWNORMAL) <= 32)
+            MessageBoxW(g_tray, L"Não foi possível baixar ou iniciar a atualização. Tente novamente mais tarde.", kAppName,
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        else
+            DestroyWindow(g_tray);  // exit so the installer can replace the exe; it reopens FencesX when done
+    }
+    delete u;
+}
+
 // ---------- tray ----------
 
 void AddTrayIcon() {
@@ -623,7 +764,7 @@ void AddTrayIcon() {
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     n.uCallbackMessage = WM_TRAY;
     n.hIcon = g_iconSm;
-    lstrcpynW(n.szTip, kAppName, ARRAYSIZE(n.szTip));
+    lstrcpynW(n.szTip, L"FencesX " FENCESX_VERSION_W, ARRAYSIZE(n.szTip));
     Shell_NotifyIconW(NIM_ADD, &n);
 }
 
@@ -659,9 +800,14 @@ POINT WorkAreaCenter() {
 
 void TrayMenu() {
     HMENU m = CreatePopupMenu();
+    if (!g_updTag.empty()) {
+        AppendMenuW(m, MF_STRING | (g_downloading ? MF_GRAYED : 0), 5, (L"Instalar atualização " + Widen(g_updTag)).c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING, 1, L"Nova cerca");
     AppendMenuW(m, MF_STRING, 2, g_visible ? L"Ocultar cercas" : L"Mostrar cercas");
     AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), 3, L"Iniciar com o Windows");
+    AppendMenuW(m, MF_STRING, 6, L"Verificar atualizações");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 4, L"Sair");
     POINT p;
@@ -672,6 +818,8 @@ void TrayMenu() {
     if (cmd == 1) { SetVisible(true); NewFence(WorkAreaCenter(), true); }
     if (cmd == 2) SetVisible(!g_visible);
     if (cmd == 3) SetAutostart(!IsAutostart());
+    if (cmd == 5) InstallUpdate();
+    if (cmd == 6) CheckForUpdates(true);
     if (cmd == 4) DestroyWindow(g_tray);
 }
 
@@ -689,6 +837,14 @@ LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TRAY:
         if (LOWORD(l) == WM_RBUTTONUP) TrayMenu();
         if (LOWORD(l) == WM_LBUTTONDBLCLK) SetVisible(!g_visible);
+        if (LOWORD(l) == NIN_BALLOONUSERCLICK) InstallUpdate();
+        return 0;
+    case WM_UPDATE:
+        OnUpdateMessage(w, reinterpret_cast<UpdateResult*>(l));
+        return 0;
+    case WM_TIMER:  // first check shortly after start, then once a day
+        SetTimer(h, 1, kCheckEveryMs, nullptr);
+        CheckForUpdates(false);
         return 0;
     case WM_QUERYENDSESSION:
         Save();
@@ -787,6 +943,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     AddTrayIcon();
     Load();
     if (g_fences.empty()) NewFence(WorkAreaCenter(), false);
+    SetTimer(g_tray, 1, kCheckDelayMs, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

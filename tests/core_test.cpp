@@ -22,5 +22,18 @@ int main() {
     assert(CellAt(g, g.x0 + 1, 35, 34, 80, 84, 80, 5) == 3);                    // scrolled one row
     assert(CellAt(g, g.x0 - 1, 35, 34, 0, 84, 80, 5) == -1);
     assert(ContentHeight(g, 5, 80, 6) == 2 * 80 + 12);
+
+    std::string j = R"({"tag_name": "v1.2.0","assets":[{"browser_download_url":"https://x/FencesX.exe"},)"
+                    R"({"browser_download_url":"https://x/FencesX-Setup.exe"}]})";
+    assert(JsonString(j, "tag_name") == "v1.2.0");
+    assert(JsonString(j, "missing").empty());
+    assert(AssetUrl(j, "FencesX-Setup.exe") == "https://x/FencesX-Setup.exe");
+    assert(AssetUrl(j, "FencesX.exe") == "https://x/FencesX.exe");
+    assert(AssetUrl(j, "Other.exe").empty());
+    assert(JsonString(R"({"a":"q\"x"})", "a") == "q\"x");
+    assert(IsNewerVersion("v1.2.0", "1.1.9"));
+    assert(IsNewerVersion("v1.10.0", "1.9.0"));
+    assert(!IsNewerVersion("v1.0.0", "1.0.0"));
+    assert(!IsNewerVersion("v0.9.9", "1.0.0"));
     std::puts("core_test: ok");
 }

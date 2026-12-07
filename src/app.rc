@@ -1,9 +1,10 @@
 #include <windows.h>
+#include "version.h"
 1 ICON "app.ico"
 1 24 "app.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION FENCESX_VERSION_NUM
+PRODUCTVERSION FENCESX_VERSION_NUM
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,8 +12,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "FencesX - organizador leve da Area de Trabalho"
       VALUE "ProductName", "FencesX"
-      VALUE "FileVersion", "1.0.0"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "FileVersion", FENCESX_VERSION
+      VALUE "ProductVersion", FENCESX_VERSION
     END
   END
   BLOCK "VarFileInfo"

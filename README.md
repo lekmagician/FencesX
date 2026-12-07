@@ -25,9 +25,20 @@ Cada cerca é uma pasta em `%USERPROFILE%\FencesX\<nome>`. Soltar um ícone na c
 
 Configuração: `%APPDATA%\FencesX\fencesx.ini`.
 
-## Download
+## Instalar
 
-Baixe `FencesX.exe` em [Releases](../../releases) (ou nos artefatos do GitHub Actions) e execute. Não precisa instalar.
+Baixe **`FencesX-Setup.exe`** em [Releases](../../releases/latest) e execute. Instala só para o seu usuário (sem pedir administrador), cria atalho no Menu Iniciar e pode iniciar com o Windows. Desinstale por Configurações > Aplicativos (as pastas das cercas e seus arquivos são mantidos).
+
+Prefere sem instalar? Baixe o `FencesX.exe` portátil.
+
+## Atualizações
+
+O FencesX verifica as Releases do GitHub ao iniciar e uma vez por dia. Quando há versão nova, aparece um aviso na bandeja: **nada é instalado sem você clicar** no aviso (ou em "Instalar atualização" no menu da bandeja) e confirmar. Também há "Verificar atualizações" no menu.
+
+## Publicar uma nova versão
+
+1. Altere a versão em `CMakeLists.txt` (`project(FencesX VERSION x.y.z ...)`) e faça push.
+2. No GitHub, crie uma Release com a tag `vx.y.z`. O GitHub Actions compila e anexa `FencesX-Setup.exe` e `FencesX.exe`, e os usuários são avisados.
 
 ## Compilar
 
