@@ -676,6 +676,8 @@ bool FenceMenu(Fence* f, POINT sp) {
             wchar_t path[MAX_PATH];
             if (SHGetPathFromIDListW(p, path)) {
                 f->folder = path;
+                f->title = PathFindFileNameW(path);  // start with the folder's name; rename any time
+                SetWindowTextW(f->hwnd, f->title.c_str());
                 Watch(f);
                 Reload(f);
                 Save();
